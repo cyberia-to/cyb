@@ -78,7 +78,7 @@ the [[bbg]] maintains six [[NMT]] indexes over the same data:
 | by_particle | particle_hash | all edges touching a [[particle]] |
 | [[focus]] | neuron_id | current focus value per neuron |
 | balance | neuron_id | current balance per neuron |
-| coins | denom_hash | fungible [[token]] supply |
+| coins | token id | fungible [[token]] supply |
 | cards | card_id | non-fungible knowledge assets |
 
 the graph serves as infrastructure for itself:

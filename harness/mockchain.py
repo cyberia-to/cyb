@@ -51,7 +51,7 @@ class Handler(BaseHTTPRequestHandler):
                 "protocol: soft3/mockchain/v2\n"
                 f"height: {h}\n"
                 f"bbg-root: {root(h)}\n"
-                "denom: testpussy\n"
+                "token-name: testpussy\n"
                 "prefix: pussy\n"
             ).encode()
             self.send_response(200)
