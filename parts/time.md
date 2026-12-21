@@ -1,7 +1,7 @@
 ---
 title: time
 tags: cyb, core
-alias: cyb time
+alias: cyb time, cy time, time organ, cy/chroma/time, cy/specs/time, cy/specs/chroma/time
 crystal-type: entity
 crystal-domain: cyb
 ---
