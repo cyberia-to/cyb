@@ -26,9 +26,14 @@
 //!   makes one instead of waiting for the next probe.
 //!
 //! Config lives in `~/cyb/networks.toml`, edited by the commander:
-//! `net add <name> <url>` / `net set <name> <url>` / `net rm <name>` /
-//! `net` to list. spacepussy-test is the default first network.
+//! `net add <name> <url>` / `net set <name> <url>` / `net pin <name> <network-hex>` /
+//! `net` to list. Name/URL-only legacy entries are read-only until explicitly pinned.
 
+mod config;
+mod native;
+pub use config::handle_command;
+use config::load_config;
+pub use native::{Endpoint, HttpTransport};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -72,6 +77,8 @@ const RETRY_EVERY: Duration = Duration::from_secs(5);
 pub struct NetState {
     pub name: String,
     pub url: String,
+    pub network: Option<[u8; 32]>,
+    pub profile: Option<String>,
     /// Last seen chain height (0 = never reached).
     pub height: u64,
     /// Last seen state root (bbg-root), hex.
@@ -135,7 +142,9 @@ impl NetHub {
     /// network. Edits land via [`reload`], which retires the old threads.
     pub fn start() -> Self {
         let hub = NetHub::default();
-        hub.reload();
+        if let Err(e) = hub.reload() {
+            eprintln!("network configuration: {e}");
+        }
         hub
     }
 
@@ -153,7 +162,13 @@ impl NetHub {
                         return; // config changed; a newer thread owns this
                     }
                     let step = step_status_with(&agent, &url);
+                    if generation.load(std::sync::atomic::Ordering::SeqCst) != born {
+                        return;
+                    }
                     if let Ok(mut v) = states.lock() {
+                        if generation.load(std::sync::atomic::Ordering::SeqCst) != born {
+                            return;
+                        }
                         if let Some(n) = v.iter_mut().find(|n| n.name == name) {
                             n.tx += (url.len() + 16) as u64; // request line, honest floor
                             match &step {
@@ -195,22 +210,23 @@ impl NetHub {
     }
 
     /// Re-read the config, keeping live counters for networks that stay.
-    pub fn reload(&self) {
-        let configured = load_config();
+    pub fn reload(&self) -> Result<(), String> {
+        let configured = load_config()?;
         let born = self
             .generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
         if let Ok(mut v) = self.states.lock() {
             let old = std::mem::take(&mut *v);
-            for (name, url) in &configured {
+            for config in &configured {
+                let (name, url) = (&config.name, &config.url);
                 let mut st = old
                     .iter()
                     .find(|n| &n.name == name)
                     .cloned()
                     .unwrap_or_default();
                 st.name = name.clone();
-                if &st.url != url {
+                if &st.url != url || st.network != config.network || st.profile != config.profile {
                     // A different endpoint is a different conversation.
                     st = NetState {
                         name: st.name.clone(),
@@ -218,87 +234,21 @@ impl NetHub {
                     };
                 }
                 st.url = url.clone();
+                st.network = config.network;
+                st.profile = config.profile.clone();
                 v.push(st);
             }
         }
-        for (name, url) in configured {
-            self.spawn_sync(name, url, born);
+        for config in configured {
+            self.spawn_sync(config.name, config.url, born);
         }
+        Ok(())
     }
-}
-
-fn config_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    std::path::Path::new(&home)
-        .join("cyb")
-        .join("networks.toml")
 }
 
 fn state_path() -> std::path::PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     std::path::Path::new(&home).join("cyb").join("netstate")
-}
-
-/// `[[network]]` blocks with `name` and `url` keys. Hand-parsed, same as
-/// every other cyb config: one less dependency, one obvious format.
-fn parse_config(text: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let (mut name, mut url): (Option<String>, Option<String>) = (None, None);
-    let mut flush = |name: &mut Option<String>, url: &mut Option<String>, out: &mut Vec<_>| {
-        if let (Some(n), Some(u)) = (name.take(), url.take()) {
-            out.push((n, u));
-        }
-    };
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with("[[") {
-            flush(&mut name, &mut url, &mut out);
-        } else if let Some((k, v)) = line.split_once('=') {
-            let v = v.trim().trim_matches('"').to_string();
-            match k.trim() {
-                "name" => name = Some(v),
-                "url" => url = Some(v.trim_end_matches('/').to_string()),
-                _ => {}
-            }
-        }
-    }
-    flush(&mut name, &mut url, &mut out);
-    out
-}
-
-fn load_config() -> Vec<(String, String)> {
-    let path = config_path();
-    match std::fs::read_to_string(&path) {
-        Ok(text) => parse_config(&text),
-        Err(_) => {
-            // First boot: pussy is the first network — the one the stack
-            // tests itself against.
-            let default = "# Networks this body talks to. Edited by hand or by the\n\
-                           # commander: net add <name> <url> / net set / net rm\n\
-                           \n\
-                           [[network]]\n\
-                           name = \"pussy\"\n\
-                           url = \"https://cyb.ai/spacepussy-test\"\n";
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(&path, default);
-            parse_config(default)
-        }
-    }
-}
-
-fn save_config(nets: &[(String, String)]) -> Result<(), String> {
-    let mut text = String::from(
-        "# Networks this body talks to. Edited by hand or by the\n\
-         # commander: net add <name> <url> / net set / net rm\n",
-    );
-    for (name, url) in nets {
-        text.push_str(&format!(
-            "\n[[network]]\nname = \"{name}\"\nurl = \"{url}\"\n"
-        ));
-    }
-    std::fs::write(config_path(), text).map_err(|e| e.to_string())
 }
 
 /// The last good state per network, on disk — a restarted body remembers
@@ -350,82 +300,6 @@ fn short_err(e: &str) -> String {
     s
 }
 
-// ── the commander verbs ─────────────────────────────────────────────────
-
-/// `net ...` from com. Returns what to say; the hub reloads after edits.
-pub fn handle_command(rest: &str, hub: &NetHub) -> String {
-    let rest = rest.trim();
-    let mut nets = load_config();
-    if rest.is_empty() || rest == "list" {
-        if nets.is_empty() {
-            return "net: none configured - net add <name> <url>".into();
-        }
-        let states = hub.snapshot();
-        return nets
-            .iter()
-            .map(|(n, u)| {
-                let st = states.iter().find(|s| &s.name == n);
-                match st {
-                    Some(s) if s.height > 0 => {
-                        format!("{n} {u} - h={} {}", s.height, short_root(&s.root))
-                    }
-                    _ => format!("{n} {u} - not reached yet"),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("  |  ");
-    }
-    if let Some(spec) = rest.strip_prefix("add ") {
-        let Some((name, url)) = split_name_url(spec) else {
-            return "net add <name> <url>".into();
-        };
-        if nets.iter().any(|(n, _)| *n == name) {
-            return format!("net: {name} exists - net set {name} <url> to change it");
-        }
-        nets.push((name.clone(), url));
-        return apply(&nets, hub, format!("net: {name} added"));
-    }
-    if let Some(spec) = rest.strip_prefix("set ") {
-        let Some((name, url)) = split_name_url(spec) else {
-            return "net set <name> <url>".into();
-        };
-        match nets.iter_mut().find(|(n, _)| *n == name) {
-            Some(entry) => {
-                entry.1 = url;
-                apply(&nets, hub, format!("net: {name} repointed"))
-            }
-            None => format!("net: no network named {name}"),
-        }
-    } else if let Some(name) = rest.strip_prefix("rm ") {
-        let name = name.trim();
-        let before = nets.len();
-        nets.retain(|(n, _)| n != name);
-        if nets.len() == before {
-            return format!("net: no network named {name}");
-        }
-        apply(&nets, hub, format!("net: {name} gone"))
-    } else {
-        "net [list]  |  net add <name> <url>  |  net set <name> <url>  |  net rm <name>".into()
-    }
-}
-
-fn split_name_url(spec: &str) -> Option<(String, String)> {
-    let mut it = spec.split_whitespace();
-    let name = it.next()?.to_string();
-    let url = it.next()?.trim_end_matches('/').to_string();
-    (!url.is_empty()).then_some((name, url))
-}
-
-fn apply(nets: &[(String, String)], hub: &NetHub, ok: String) -> String {
-    match save_config(nets) {
-        Ok(()) => {
-            hub.reload();
-            ok
-        }
-        Err(e) => format!("net: {e}"),
-    }
-}
-
 pub fn short_root(root: &str) -> String {
     if root.len() <= 8 {
         root.to_string()
@@ -437,20 +311,6 @@ pub fn short_root(root: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn config_round_trips() {
-        let text = "\n[[network]]\nname = \"pussy\"\nurl = \"https://cyb.ai/spacepussy-test\"\n\
-                    \n[[network]]\nname = \"local\"\nurl = \"http://127.0.0.1:9911/\"\n";
-        let nets = parse_config(text);
-        assert_eq!(
-            nets,
-            vec![
-                ("pussy".into(), "https://cyb.ai/spacepussy-test".into()),
-                ("local".into(), "http://127.0.0.1:9911".into()),
-            ]
-        );
-    }
 
     #[test]
     fn status_fields_parse_from_soft3_form() {

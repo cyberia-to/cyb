@@ -1,13 +1,12 @@
 //! Sigma world — Bevy money surface (balance, send, events, sense).
 //!
-//! Opens the same durable graph as `cy` (`~/cyb/graph.log`) and drives
-//! [`MoneyWallet`]. Hotkey: Cmd+4 · address `cyb://sigma`.
+//! Displays the selected network observation and submits payments through the
+//! common robot registry. Local book commands remain available in `cy`.
 
 use bevy::prelude::*;
-use cyb_core::{MoneyEvent, MoneyWallet, money_to_sense};
 use prysm::theme;
 
-use super::{ComInbox, Notice, SharedCell, Speaker, WorldState};
+use super::WorldState;
 use crate::shell::chrome::{CHROME_BOTTOM_H, CHROME_TOP_H};
 
 pub mod chain;
@@ -27,69 +26,8 @@ struct ChainAddrBtn;
 #[derive(Component)]
 struct SigmaRoot;
 
-#[derive(Component)]
-struct SigmaBalanceLabel;
-
-#[derive(Component)]
-struct SigmaStatusLabel;
-
-#[derive(Component)]
-enum SigmaBtn {
-    Fund,
-    Send,
-    Finalize,
-    Refresh,
-}
-
-/// Live money state for the sigma world. The graph itself lives in
-/// [`SharedCell`]; sigma keeps only the wallet that signs into it.
-#[derive(Resource)]
-pub struct SigmaState {
-    wallet: MoneyWallet,
-    token: [u8; 32],
-    peer: [u8; 32],
-    balance: u64,
-    tip_h: u64,
-    grade4: bool,
-    status: String,
-}
-
-impl SigmaState {
-    /// Built against the shared cell rather than `Default`, because the tip
-    /// and balance are read out of the same graph everyone else writes.
-    fn new(shared: &SharedCell, neuron: [u8; 32]) -> Self {
-        let cell = shared.cell.lock().expect("shared cell poisoned");
-        let mut wallet = MoneyWallet::new(neuron).with_tip_prover();
-        wallet.sync_tip_local(&cell);
-        // PUSSY, not CYB: the nearest chain this cyb will actually join —
-        // small state, no financial stakes, halted with its snapshot in hand.
-        let token = label_particle("PUSSY");
-        let peer = label_particle("bob");
-        let balance = wallet.balance(&cell, &neuron, &token);
-        let tip_h = wallet.tip().height;
-        let grade4 = wallet.grade4();
-        Self {
-            wallet,
-            token,
-            peer,
-            balance,
-            tip_h,
-            grade4,
-            status: format!("neuron {}", hex3(&neuron)),
-        }
-    }
-}
-
 impl Plugin for SigmaWorldPlugin {
     fn build(&self, app: &mut App) {
-        // Built here, not in a Startup system: `CYB_WORLD=sigma` makes this
-        // the boot world, and insert_state applies the initial transition
-        // during plugin build — OnEnter runs before any Startup schedule, so
-        // the state must already exist. WorldsPlugin registered SharedCell
-        // just before this plugin.
-        let shared = app.world().resource::<SharedCell>().clone();
-        let neuron = app.world().resource::<super::identity::Identity>().neuron;
-        app.insert_resource(SigmaState::new(&shared, neuron));
         app.init_resource::<chain::ChainMoney>();
         app.add_systems(
             OnEnter(WorldState::Sigma),
@@ -97,7 +35,7 @@ impl Plugin for SigmaWorldPlugin {
         )
         .add_systems(
             Update,
-            (handle_chain_buttons, refresh_chain_labels).run_if(in_state(WorldState::Sigma)),
+            (handle_chain_buttons, refresh_chain_labels, refresh_attachments).run_if(in_state(WorldState::Sigma)),
         )
         // The balance poll runs in EVERY world: sigma and the body's
         // zheng card read the same ChainMoney, so the money is one
@@ -108,7 +46,8 @@ impl Plugin for SigmaWorldPlugin {
 
 fn setup_sigma(
     mut commands: Commands,
-    _state: Res<SigmaState>,
+    registry: Res<super::identity::RobotRegistry>,
+    destination: Option<Res<prysm::navigation::ActiveDestination>>,
     mut worlds: Query<(&crate::worlds::WorldUi, &mut Visibility)>,
 ) {
     if crate::worlds::reveal_world(WorldState::Sigma, &mut worlds) {
@@ -146,6 +85,13 @@ fn setup_sigma(
                     ..default()
                 },
                 TextColor(Color::srgb(0.7, 0.95, 0.8)),
+            ));
+
+            root.spawn((
+                AttachmentSummary,
+                Text::new(attachment_summary(&registry, destination.as_deref())),
+                TextFont { font_size: 12.0, ..default() },
+                TextColor(theme::TEXT_PRIMARY),
             ));
 
             // ── the chain: earned by proving, spendable now ────────────
@@ -236,169 +182,6 @@ fn setup_sigma(
         });
 }
 
-#[allow(dead_code)] // demo wallet retired; kept until MoneyWallet grows a real role
-fn handle_sigma_buttons(
-    mut interactions: Query<(&Interaction, &SigmaBtn), Changed<Interaction>>,
-    mut state: ResMut<SigmaState>,
-    shared: Res<SharedCell>,
-    mut inbox: ResMut<ComInbox>,
-    mut notice: ResMut<Notice>,
-) {
-    for (interaction, btn) in &mut interactions {
-        if *interaction != Interaction::Pressed {
-            continue;
-        }
-        let peer = state.peer;
-        let token = state.token;
-
-        // What the press meant, in the words someone would use for it. This is
-        // the left-hand side of the record in com; everything the wallet says
-        // back lands on the right.
-        let intent = match btn {
-            SigmaBtn::Fund => "fund 100 PUSSY".to_string(),
-            SigmaBtn::Send => "send 10 PUSSY to bob".to_string(),
-            SigmaBtn::Finalize => "finalize the block".to_string(),
-            SigmaBtn::Refresh => "refresh the tip".to_string(),
-        };
-        inbox.say(Speaker::User, intent);
-
-        let mut said: Vec<String> = Vec::new();
-        let wallet = &mut state.wallet;
-        let mut cell_guard = shared.cell.lock().expect("shared cell poisoned");
-        let cell = &mut *cell_guard;
-        match btn {
-            SigmaBtn::Fund => {
-                wallet.fund_for_test(cell, token, 100);
-                said.push("funded +100 PUSSY".into());
-                drain_sense_parts(wallet, &mut said);
-            }
-            SigmaBtn::Send => {
-                if !wallet.grade4() {
-                    wallet.sync_tip_local(cell);
-                }
-                match wallet.send(cell, peer, token, 10) {
-                    Ok((sig, ev)) => {
-                        let ok = ev.verify(wallet.tip());
-                        said.push(format!("sent 10 -> bob  sig {} final={ok}", hex3(&sig)));
-                        drain_sense_parts(wallet, &mut said);
-                    }
-                    Err(e) => said.push(format!("send failed: {e:?}")),
-                }
-            }
-            SigmaBtn::Finalize => {
-                wallet.finalize_block(cell);
-                let ready = wallet.mature_settles();
-                let h = wallet.tip().height;
-                let g4 = wallet.grade4();
-                said.push(format!(
-                    "finalize h={h} grade4={g4} matured={}",
-                    ready.len()
-                ));
-            }
-            SigmaBtn::Refresh => {
-                wallet.sync_tip_local(cell);
-                said.push("refreshed tip".into());
-            }
-        }
-
-        // The first line is the summary of what happened; the rest is the
-        // detail. The summary is what surfaces as a notice, so you learn the
-        // transfer went through without leaving the page you are on.
-        if let Some(first) = said.first() {
-            notice.show(first.clone());
-        }
-        drop(cell_guard);
-        shared.bump();
-        for line in said {
-            inbox.say(Speaker::System, line);
-        }
-        refresh_numbers(&mut state, &shared);
-    }
-}
-
-fn drain_sense_parts(wallet: &mut MoneyWallet, log: &mut Vec<String>) {
-    let neuron = wallet.neuron;
-    let ev = wallet.drain_events();
-    for e in &ev {
-        log.push(format_event(e));
-    }
-    for n in money_to_sense(neuron, &ev) {
-        log.push(format!(
-            "NOTIFY {} amt={} {}",
-            n.kind,
-            n.amount,
-            hex3(&n.reason)
-        ));
-    }
-}
-
-#[allow(dead_code)]
-fn refresh_sigma_labels(
-    state: Res<SigmaState>,
-    mut bal: Query<&mut Text, (With<SigmaBalanceLabel>, Without<SigmaStatusLabel>)>,
-    mut status: Query<&mut Text, (With<SigmaStatusLabel>, Without<SigmaBalanceLabel>)>,
-) {
-    if !state.is_changed() {
-        return;
-    }
-    if let Ok(mut t) = bal.single_mut() {
-        *t = Text::new(balance_text(&state));
-    }
-    if let Ok(mut t) = status.single_mut() {
-        *t = Text::new(format!(
-            "{} / tip h={} grade4={}",
-            state.status,
-            state.tip_h,
-            if state.grade4 { "yes" } else { "no" }
-        ));
-    }
-}
-
-fn refresh_numbers(state: &mut SigmaState, shared: &SharedCell) {
-    let n = state.wallet.neuron;
-    let cell = shared.cell.lock().expect("shared cell poisoned");
-    state.balance = state.wallet.balance(&cell, &n, &state.token);
-    state.tip_h = state.wallet.tip().height;
-    state.grade4 = state.wallet.grade4();
-}
-
-fn format_event(e: &MoneyEvent) -> String {
-    match e {
-        MoneyEvent::TransferOut { amount, to, .. } => {
-            format!("out {amount} -> {}", hex3(to))
-        }
-        MoneyEvent::TransferIn { amount, from, .. } => {
-            format!("in {amount} <- {}", hex3(from))
-        }
-        MoneyEvent::RewardCredited { amount, clock, .. } => format!("reward {:?} {amount}", clock),
-        MoneyEvent::Finalized { signal, .. } => format!("final {}", hex3(signal)),
-        MoneyEvent::TipAdvanced { height, grade4, .. } => {
-            format!("tip h={height} g4={grade4}")
-        }
-        MoneyEvent::BalanceUpdated { amount, .. } => format!("bal={amount}"),
-        MoneyEvent::FinalityFailed { reason, .. } => format!("fail {reason}"),
-    }
-}
-
-fn balance_text(state: &SigmaState) -> String {
-    format!("{} PUSSY", state.balance)
-}
-
-fn label_particle(label: &str) -> [u8; 32] {
-    let mut p = [0u8; 32];
-    let b = label.as_bytes();
-    let n = b.len().min(32);
-    p[..n].copy_from_slice(&b[..n]);
-    p
-}
-
-fn hex3(b: &[u8]) -> String {
-    b[..3.min(b.len())]
-        .iter()
-        .map(|x| format!("{x:02x}"))
-        .collect()
-}
-
 /// Entering sigma asks the chain; the answer lands via the shared slot.
 /// Defensive on purpose: with `CYB_WORLD=sigma` the initial OnEnter can
 /// fire while plugins are still assembling, before body's resources
@@ -411,8 +194,9 @@ fn refresh_chain_on_enter(
     let (Some(money), Some(hub), Some(who)) = (money, hub, who) else {
         return;
     };
-    if let Some(url) = chain::chain_url(&hub.0) {
-        money.refresh(url, chain::neuron_hex(&who));
+    match chain::chain_endpoint(&hub.0, &who) {
+        Ok(endpoint) => money.refresh(endpoint, (*who).clone()),
+        Err(e) => money.unavailable(&who, e),
     }
 }
 
@@ -506,7 +290,42 @@ fn poll_chain(
     if money.snapshot().busy {
         return;
     }
-    if let Some(url) = chain::chain_url(&hub.0) {
-        money.refresh(url, chain::neuron_hex(&who));
+    match chain::chain_endpoint(&hub.0, &who) {
+        Ok(endpoint) => money.refresh(endpoint, (*who).clone()),
+        Err(e) => money.unavailable(&who, e),
     }
+}
+
+#[derive(Component)]
+struct AttachmentSummary;
+fn attachment_summary(registry: &super::identity::RobotRegistry, destination: Option<&prysm::navigation::ActiveDestination>) -> String {
+    let robot = match registry.0.robot() { Ok(robot) => robot, Err(e) => return format!("attachments unavailable: {e}") };
+    let mut lines = vec![format!("{} / {} attachments", robot.name, robot.attachments.len())];
+    if let Some(route)=destination.and_then(|d|d.0.as_ref()) {
+        if matches!(route.destination,prysm::navigation::Destination::Neuron(_)|prysm::navigation::Destination::Prog{..}) {
+            lines.push(format!("inspecting {}",route.uri().unwrap_or_else(|e|e.to_string())));
+        }
+    }
+    for a in robot.attachments.iter().take(8) {
+        let subject = match &a.binding.subject {
+            cyb_core::robot::SubjectRef::Native(id) => super::identity::hex(id)[..12].to_owned(),
+            cyb_core::robot::SubjectRef::Foreign { domain, address } => format!("{domain}:{}", String::from_utf8_lossy(address)),
+        };
+        let network = match &a.binding.network {
+            cyb_core::robot::NetworkRef::Native(id) => super::identity::hex(id)[..12].to_owned(),
+            cyb_core::robot::NetworkRef::Foreign { domain, network } => format!("{domain}:{}", String::from_utf8_lossy(network)),
+        };
+        lines.push(format!("{} {} / {subject} / {network} / {:?} {:?} / {}",
+            if robot.selected == Some(a.id) { "*" } else { " " },
+            &super::identity::hex(&a.id)[..8], a.binding.access, a.binding.state, a.devices.join(", ")));
+    }
+    lines.push(if robot.attachments.len() > 8 { "first 8 shown; `neuron` lists all attachments" } else {
+        "`neuron use ID` selects; `neuron` lists attachment commands"
+    }.into());
+    lines.join("\n")
+}
+fn refresh_attachments(registry: Res<super::identity::RobotRegistry>, destination: Option<Res<prysm::navigation::ActiveDestination>>, mut labels: Query<&mut Text, With<AttachmentSummary>>) {
+    if !registry.is_changed() && !destination.as_ref().is_some_and(|d|d.is_changed()) { return; }
+    let text = attachment_summary(&registry, destination.as_deref());
+    for mut label in &mut labels { **label = text.clone(); }
 }

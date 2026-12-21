@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""mockchain — a deterministic stand-in chain for the fleet harness.
+"""Readonly deterministic beacon fixture for the fleet harness.
+
+Authenticated relay is tested against the real soft3 node, never this fixture.
 
 Serves the soft3 /status form (the same one cyb.ai/spacepussy-test speaks):
 height advances every TICK seconds from process start, bbg-root is
@@ -76,22 +78,11 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
-        global links
-        length = int(self.headers.get("Content-Length", 0))
-        self.rfile.read(length)  # accept any well-formed link
-        if self.path.rstrip("/") == "/v1/link":
-            with lock:
-                links += 1
-            h = height()
-            body = f'{{"ok": true, "height": {h}, "root": "{root(h)}"}}\n'.encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        else:
-            self.send_response(404)
-            self.end_headers()
+        # A status fixture has no native signing profile and must never accept
+        # a client write. Keeping /links == 0 detects accidental legacy relay.
+        self.send_response(401)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def log_message(self, *args):  # quiet: the harness owns the narrative
         pass

@@ -4,7 +4,7 @@
 # crystal-domain: cyber
 # ---
 # cyb-cli — the terminal face of a cyb. One-shot commands and a REPL, both
-# driving a cyb-core Cell. No bevy, no rendering — just the graph in a prompt.
+# driving a cyb-core GraphSession and captured neuron tasks.
 [package]
 name = "cy"
 version = "0.1.0"
@@ -17,7 +17,9 @@ name = "cy"
 path = "src/main.rs"
 
 [dependencies]
+zeroize = "1"
 cyb-core = { path = "../core" }
+soma-kernel = { path = "../../soma/kernel" }
 inf-value = { path = "../../inf/rs/value" }
 # the legacy-key bridge: verify a migration claim, then record it in the graph
 mudra = { package = "cyber-mudra", path = "../../mudra" }
@@ -25,4 +27,8 @@ mudra = { package = "cyber-mudra", path = "../../mudra" }
 tru = { package = "cyber-tru", path = "../../tru/rs" }
 # the tool registry (tools.toml) — the single source of truth for the toolset
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

@@ -6,7 +6,7 @@ description = "Minimal cyb runtime core — chroma graph, signal bus, well-known
 license = "Cyber"
 
 [dependencies]
-cybergraph = { path = "../../cybergraph" }
+cybergraph = { path = "../../cybergraph", features = ["local-storage"] }
 bbg = { path = "../../bbg/rs" }
 cyber-hemera = { path = "../../hemera/rs" }
 # codec only (chain, frames, tape) — not the iroh/radio transport (`net`)
@@ -15,3 +15,18 @@ foculus = { path = "../../foculus", default-features = false }
 tru = { package = "cyber-tru", path = "../../tru/rs" }
 # PLUMB conservation mint ledger
 tok = { package = "cyber-tok", path = "../../tok/rs" }
+tempfile = "3"
+neuron-model = { path = "../../neuron/model", default-features = false, features = ["serde"] }
+neuron-node = { path = "../../neuron/node" }
+neuron-engine = { path = "../../neuron/engine" }
+soma-agent = { path = "../../soma/agent" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = { version = "1", features = ["derive"] }
+getrandom = "0.2"
+chacha20poly1305 = "0.10"
+sha2 = "0.10"
+mudra = { package = "cyber-mudra", path = "../../mudra", default-features = false, features = ["bridge"] }
+
+[dev-dependencies]
+neuron-rune = { path = "../../neuron/rune" }

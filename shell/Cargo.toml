@@ -20,6 +20,8 @@ name = "cyb"
 path = "src/main.rs"
 
 [dependencies]
+zeroize = "1"
+tempfile = "3"
 ureq       = { version = "3", features = ["json"] }
 zheng      = { path = "../../zheng/rs" }
 nebu       = { package = "strata-nebu", path = "../../strata/nebu/rs" }
@@ -91,3 +93,6 @@ arboard = "3"
 # it until p2p distribution lands.
 [target.'cfg(target_os = "macos")'.dependencies]
 glia-import = { package = "import", path = "../../glia/import" }
+
+[dev-dependencies]
+soft3 = { path = "../../soft3/crate" }

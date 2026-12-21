@@ -8,11 +8,16 @@ crystal-size: deep
 
 # robot
 
-the Robot is the cyberian entity. one architecture, fractal at every scale — the same shape for one [[soma]] avatar, one institution, one state. everything cyberian is a Robot or part of one.
+Robot/neuron/prog relationships follow [architecture](../specs/architecture.md)
+and organ meanings follow [anatomy](../anatomy.md). Identity and execution below
+use that model. The economic/PLUMB sections are proposed application profiles:
+their proofs, accounting and markets require their own implemented contracts.
+
+the Robot is the cyberian entity. one architecture, fractal at every scale — the same shape for one personal robot, one institution, one state. everything cyberian is a Robot or part of one.
 
 what reduces to what:
 
-- soma — the runtime that animates a single Robot on one Body
+- soma — cognition and task strategy composed with neuron execution on available bodies
 - org — Robot vocabulary applied to institutional Robots
 - system — the on-chain accounting projection of Robot agency
 - cybergraph — the storage substrate that holds every Robot's actions
@@ -28,20 +33,21 @@ every Robot composes the same four attributes:
 | attribute | what it is |
 |---|---|
 | Body | mortal physical vessel — machine, building, jurisdiction |
-| Soul | immortal cognitive root — root Neuron, holds Sigma, orchestrates worker Neurons |
-| Avatar | portable persona — the character the Robot presents; voice, style, accumulated reputation |
-| Name | unique NFT identifier on the [[cybergraph]] (@master, @joy) |
+| Soul | versioned configuration and policy interpreted by soma and ward |
+| Avatar | visualization of the robot; presentation follows its configured persona |
+| Name | robot name and its explicit registration/resolution profile (@master, @joy) |
 
 internal structure of any Robot:
 
 | concept | what it is |
 |---|---|
-| Neuron | atomic cognitive worker; has Addresses across networks |
-| Address | Neuron's projection into one specific network |
+| Neuron | protocol subject with its own profile-defined identity, keys/rights and optional program execution |
+| Address | network/profile-qualified representation; identical text across foreign domains does not merge subjects |
+| Prog / Task | installed code/state and admitted work under a neuron; data IDs with independent lifecycle and no additional keys |
 
-a Robot outlasts any Body. when the Body fails, Soul + Avatar + Name migrate together to a new Body — same Robot, new vessel. only the Body dies.
+a Robot outlasts any Body. when the Body fails, its configuration, bindings, retained graph/content and required encrypted custody can be restored to another Body under current authority and writer fencing. the robot name and neuron identities persist; execution waits for a complete resumable closure.
 
-the shape is fractal. a person is a Robot. a DAO is a Robot. a city is a Robot. a network state is a Robot. each holds Neurons that hold Addresses that hold balances. Body, Soul, Avatar, and Name scale up: at institutional scale Body becomes infrastructure, Soul becomes the founding-Neuron cluster, Avatar becomes the brand and culture, Name becomes the on-chain identifier of the entity.
+the shape is fractal. a person is a Robot. a DAO is a Robot. a city is a Robot. a network state is a Robot. each attaches neurons for explicit identity domains, networks, keys and devices. balances remain protocol-accounted values queried through those bindings. Body, Soul, Avatar, and Name scale up: at institutional scale Body becomes infrastructure, Soul becomes institutional configuration and governance policy, Avatar becomes the brand and culture, Name becomes the on-chain identifier of the entity.
 
 ---
 
@@ -221,7 +227,7 @@ a Robot is alive when:
 energy > 0  AND  Sigma > 0
 ```
 
-energy is the immediate need — metabolism to be alive now. Sigma is the long-term guarantee — what the Soul holds across networks.
+energy is the immediate need — metabolism to be alive now. Sigma is the long-term guarantee — the holdings observed through explicitly attached neurons across networks.
 
 when energy crosses critical, the Robot posts a bounty against future Sigma and goes dormant. a neighbor may revive it by fulfilling the bounty; Sigma transfers, energy restores, the Robot lives. when both energy and Sigma reach zero, the Robot dies.
 
@@ -251,7 +257,7 @@ four laws hold the architecture together. violation is impossible because the pr
 |---|---|
 | Sigma conservation | every pay has exactly one source and one destination |
 | Token conservation | Σ holdings(coin) = mints − burns; mints and burns are explicit operations between designated source and sink Cards |
-| Identity conservation | Robot persists across Body replacement; Soul + Avatar + Name migrate together |
+| Identity conservation | Robot identity persists across supported Body replacement; complete state/content and explicit custody/grants govern safe resumption |
 | Accounting conservation | assets = liabilities + equity; derivable as a view from any Card's trait profile and ledger slice |
 
 provability replaces enforcement. the laws are not rules a validator checks — they are properties the proof system cannot produce a witness against.
@@ -260,7 +266,7 @@ provability replaces enforcement. the laws are not rules a validator checks — 
 
 ## related
 
-- [[soma]] — the runtime that animates a single Robot on one Body
+- [[soma]] — cognition and task strategy using neuron/prog execution
 - [[cyberia/protocol]] — the sovereign + market layer that any state Robot adds on top
 - [[cyberia/foundation/org]] — the seven lenses applied to specific cyberian Robots
 - [[cyberia/foundation/governance]] — the 147 agents that govern the cyberia state Robot

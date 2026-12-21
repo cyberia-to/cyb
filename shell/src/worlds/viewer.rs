@@ -20,7 +20,7 @@ use mir::bevy::resources::{GpuBuffers, GraphCamera, WarpTarget};
 use prysm::theme;
 
 use super::graph::BrainIndex;
-use super::{content, identity::Identity, ComInbox, ComSay, SharedCell, WorldState};
+use super::{content, identity::Identity, ComInbox, ComSay, SharedGraphSession, WorldState};
 use crate::shell::chrome::{ChromeState, CHROME_BOTTOM_H, CHROME_TOP_H};
 
 pub struct ViewerPlugin;
@@ -28,7 +28,7 @@ pub struct ViewerPlugin;
 /// The particle currently on the reading stand, and since when.
 #[derive(Resource)]
 struct Viewed {
-    idx: usize,
+    idx: Option<usize>,
     hash: [u8; 32],
     since: Instant,
 }
@@ -39,7 +39,12 @@ struct Viewed {
 /// own state gates every viewer system) — this only stages what to show
 /// once it does.
 pub fn open(commands: &mut Commands, idx: usize, hash: [u8; 32]) {
-    commands.insert_resource(Viewed { idx, hash, since: Instant::now() });
+    commands.insert_resource(Viewed { idx: Some(idx), hash, since: Instant::now() });
+}
+
+/// A URI entry can address content without a corresponding geometry node.
+pub(crate) fn open_in(world: &mut World, hash: [u8;32]) {
+    world.insert_resource(Viewed { idx: None, hash, since: Instant::now() });
 }
 
 #[derive(Component)]
@@ -119,7 +124,7 @@ fn scripted_tap(
         if let Some(mut warp) = warp {
             warp.particle_idx = Some(idx as u32);
         }
-        commands.insert_resource(Viewed { idx, hash: index.hashes[idx], since: Instant::now() });
+        commands.insert_resource(Viewed { idx: Some(idx), hash: index.hashes[idx], since: Instant::now() });
     }
 }
 
@@ -188,7 +193,7 @@ fn detect_tap(
             // The camera flies to what you chose to read.
             warp.particle_idx = Some(idx as u32);
         }
-        commands.insert_resource(Viewed { idx, hash, since: Instant::now() });
+        commands.insert_resource(Viewed { idx: Some(idx), hash, since: Instant::now() });
     }
 }
 
@@ -244,16 +249,14 @@ fn open_viewer(
     for e in &roots {
         commands.entity(e).despawn();
     }
-    let (Some(index), Some(gpu)) = (index, gpu) else { return };
+    let Some(index) = index else { return };
 
-    let sidecar = content::load();
-    let title = index
-        .labels
-        .get(viewed.idx)
+    let sidecar = &index.texts;
+    let title = viewed.idx.and_then(|idx| index.labels.get(idx))
         .cloned()
         .flatten()
         .unwrap_or_else(|| short_hex(&viewed.hash));
-    let body = sidecar.get(&viewed.hash).cloned();
+    let body = sidecar.get(&viewed.hash).map(|meta| meta.text.clone());
 
     let root = commands
         .spawn((
@@ -335,10 +338,8 @@ fn open_viewer(
     ));
 
     // The particle's vitals: identity, rank, connectivity.
-    let focus = index.focus.get(viewed.idx).copied().unwrap_or(0.0);
-    let degree = gpu
-        .csr
-        .as_ref()
+    let focus = viewed.idx.and_then(|idx|index.focus.get(idx)).copied().unwrap_or(0.0);
+    let degree = gpu.as_ref().and_then(|gpu|gpu.csr.as_ref())
         .map(|csr| neighbors(csr, viewed.idx).count())
         .unwrap_or(0);
     commands.spawn((
@@ -378,7 +379,7 @@ fn open_viewer(
     }
 
     // Axons: every neighbor is a door.
-    if let Some(csr) = gpu.csr.as_ref() {
+    if let Some(csr) = gpu.as_ref().and_then(|gpu|gpu.csr.as_ref()) {
         let mut rows: Vec<(usize, f32)> = neighbors(csr, viewed.idx).collect();
         if !rows.is_empty() {
             rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -434,10 +435,10 @@ fn open_viewer(
 }
 
 /// Symmetric CSR: one row holds every axon this particle hangs from.
-fn neighbors(csr: &mir::graph::Csr, idx: usize) -> impl Iterator<Item = (usize, f32)> + '_ {
+fn neighbors(csr: &mir::graph::Csr, idx: Option<usize>) -> impl Iterator<Item = (usize, f32)> + '_ {
     let (a, b) = (
-        csr.row_ptr.get(idx).copied().unwrap_or(0) as usize,
-        csr.row_ptr.get(idx + 1).copied().unwrap_or(0) as usize,
+        idx.and_then(|idx|csr.row_ptr.get(idx)).copied().unwrap_or(0) as usize,
+        idx.and_then(|idx|idx.checked_add(1)).and_then(|idx|csr.row_ptr.get(idx)).copied().unwrap_or(0) as usize,
     );
     (a..b.min(csr.col_idx.len()))
         .map(|e| (csr.col_idx[e] as usize, csr.values.get(e).copied().unwrap_or(0.0)))
@@ -456,7 +457,7 @@ fn handle_close(
     chrome: Res<ChromeState>,
     viewed: Option<Res<Viewed>>,
     roots: Query<Entity, With<ViewerRoot>>,
-    shared: Option<Res<SharedCell>>,
+    shared: Option<Res<SharedGraphSession>>,
     who: Option<Res<Identity>>,
     inbox: Option<ResMut<ComInbox>>,
 ) {
@@ -479,7 +480,7 @@ fn handle_neighbors(
     index: Option<Res<BrainIndex>>,
     viewed: Option<ResMut<Viewed>>,
     warp: Option<ResMut<WarpTarget>>,
-    shared: Option<Res<SharedCell>>,
+    shared: Option<Res<SharedGraphSession>>,
     who: Option<Res<Identity>>,
     inbox: Option<ResMut<ComInbox>>,
 ) {
@@ -490,7 +491,7 @@ fn handle_neighbors(
         }
         let Some(&hash) = index.hashes.get(b.0) else { continue };
         cast_reading(&viewed, shared, who, inbox);
-        viewed.idx = b.0;
+        viewed.idx = Some(b.0);
         viewed.hash = hash;
         viewed.since = Instant::now();
         if let Some(mut warp) = warp {
@@ -503,17 +504,15 @@ fn handle_neighbors(
 /// Reading time becomes a weighted link, same rule as world dwell.
 fn cast_reading(
     viewed: &Viewed,
-    shared: Option<Res<SharedCell>>,
+    shared: Option<Res<SharedGraphSession>>,
     who: Option<Res<Identity>>,
     inbox: Option<ResMut<ComInbox>>,
 ) {
     let (Some(shared), Some(who)) = (shared, who) else { return };
     let secs = viewed.since.elapsed().as_secs().max(1);
-    content::remember("brain");
-    let cast = {
-        let mut cell = shared.cell.lock().expect("shared cell poisoned");
-        cell.cast_weighted(who.neuron, [(content::particle_of("brain"), viewed.hash, secs)])
-    };
+    let cast = content::cast(&shared, &who, ["brain"], |session| {
+        session.cast_weighted(who.neuron, [(content::particle_of("brain"), viewed.hash, secs)])
+    });
     match cast {
         Ok(_) => {
             shared.bump();
@@ -530,7 +529,7 @@ fn close_on_leave(
     mut commands: Commands,
     viewed: Option<Res<Viewed>>,
     roots: Query<Entity, With<ViewerRoot>>,
-    shared: Option<Res<SharedCell>>,
+    shared: Option<Res<SharedGraphSession>>,
     who: Option<Res<Identity>>,
     inbox: Option<ResMut<ComInbox>>,
 ) {

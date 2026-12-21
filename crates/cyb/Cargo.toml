@@ -19,14 +19,15 @@ name = "cy"
 path = "src/bin/cy.rs"
 
 [dependencies]
-cybergraph = { version = "0.1.1" }
-bbg = { version = "0.1.1" }
-cyber-hemera = { version = "0.3" }
-foculus = { version = "0.1.1", default-features = false }
+cyb-core = { version = "0.1.0", path = "../../core" }
+cybergraph = { version = "0.1.1", path = "../../../cybergraph" }
+bbg = { version = "0.3", path = "../../../bbg/rs" }
+cyber-hemera = { version = "0.3", path = "../../../hemera/rs" }
+foculus = { version = "0.1.3", path = "../../../foculus", default-features = false }
 iroh = { package = "cyber-radio", version = "0.1" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 anyhow = "1"
-tru = { package = "cyber-tru", version = "0.1.1" }
-tok = { package = "cyber-tok", version = "0.1.1" }
+tru = { package = "cyber-tru", version = "0.1.1", path = "../../../tru/rs" }
+tok = { package = "cyber-tok", version = "0.1.1", path = "../../../tok/rs" }
 
 [workspace]

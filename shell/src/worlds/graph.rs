@@ -6,7 +6,7 @@ use mir::bevy::world::GraphWorldState;
 use mir::graph::{Csr, Cyberlink, ParticleIndex};
 use prysm::theme;
 
-use super::{SharedCell, WorldState};
+use super::{SharedGraphSession, WorldState};
 use crate::shell::chrome::{CHROME_BOTTOM_H, CHROME_TOP_H};
 use crate::shell::platform::SafeArea;
 
@@ -27,22 +27,27 @@ impl Plugin for GraphBridgePlugin {
     }
 }
 
-/// Rebuild mir's graph from the cell. The cybergraph is the graph brain is
-/// *for*; the synthetic constellation only stands in while the cell is still
+/// Rebuild mir's graph from the session. The cybergraph is the graph brain is
+/// *for*; the synthetic constellation only stands in while the session is still
 /// empty, so a fresh cyb has something to orbit.
 fn insert_graph_config(
     mut commands: Commands,
-    shared: Res<SharedCell>,
+    shared: Res<SharedGraphSession>,
     mut index: ResMut<BrainIndex>,
     mut stats: ResMut<BrainStats>,
     mut seen: Local<Option<u64>>,
+    mut notice: ResMut<super::Notice>,
 ) {
     let ver = shared.version.load(std::sync::atomic::Ordering::Relaxed);
     if Some(ver) == *seen {
         return;
     }
+    let texts = match super::content::load_with_meta(&shared) {
+        Ok(texts) => texts,
+        Err(e) => { notice.show(format!("graph content: {e}")); return; }
+    };
     *seen = Some(ver);
-    let axons = shared.cell.lock().expect("shared cell poisoned").axons();
+    let axons = shared.session.lock().expect("shared session poisoned").axons();
     let mut values: Option<std::sync::Arc<mir::epoch::GraphValues>> = None;
     *stats = BrainStats::default();
     let csr = if axons.is_empty() {
@@ -50,7 +55,7 @@ fn insert_graph_config(
         // graph seeds itself from use: the first world switch casts the
         // first attention link, so this state survives only until the owner
         // moves. A fake graph taught the eye to ignore the real one.
-        *index = BrainIndex::default();
+        *index = BrainIndex { texts: texts.clone(), ..Default::default() };
         Csr::empty()
     } else {
         let links: Vec<Cyberlink> = axons
@@ -147,13 +152,14 @@ fn insert_graph_config(
             let total = (d + sp + h).max(1e-12);
             [(d / total) as f32, (sp / total) as f32, (h / total) as f32]
         };
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        stats.graph_bytes =
-            std::fs::metadata(std::path::Path::new(&home).join("cyb").join("graph.log"))
-                .map(|m| m.len())
-                .unwrap_or(0);
+        // Logical encoded signal data; the BBG directory also holds indexes,
+        // text and runtime records and is not a signal-log file.
+        let bytes = shared.session.lock().expect("graph session poisoned").signal_bytes();
+        stats.signal_bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(e) => { notice.show(format!("graph size: {e:?}")); *seen = None; return; }
+        };
         // Top particles by focus, with the words behind them when known.
-        let texts = super::content::load();
         let mut ranked: Vec<([u8; 32], f32)> =
             focus_by_hash.iter().map(|(h, f)| (*h, *f)).collect();
         ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -164,8 +170,8 @@ fn insert_graph_config(
                 let name = texts
                     .get(&h)
                     .map(|t| {
-                        let mut s: String = t.chars().take(18).collect();
-                        if t.chars().count() > 18 {
+                        let mut s: String = t.text.chars().take(18).collect();
+                        if t.text.chars().count() > 18 {
                             s.push_str("..");
                         }
                         s
@@ -175,7 +181,7 @@ fn insert_graph_config(
             })
             .collect();
 
-        *index = BrainIndex::from_vocab(&vocab, &focus_by_hash);
+        *index = BrainIndex::from_vocab(&vocab, &focus_by_hash, texts);
         Csr::build(links.into_iter(), &vocab)
     };
     info!(
@@ -210,7 +216,7 @@ fn insert_graph_config(
 pub struct BrainStats {
     pub particles: usize,
     pub axons: usize,
-    pub graph_bytes: u64,
+    pub signal_bytes: u64,
     /// Sum of all link amounts — stake in the broadest sense.
     pub stake: u64,
     /// The slice of stake that is measured attention: world → world dwell.
@@ -235,6 +241,7 @@ pub(crate) struct BrainIndex {
     /// The particles themselves, CSR row order — the viewer's way from a
     /// node index back to the thing the node stands for.
     pub(crate) hashes: Vec<[u8; 32]>,
+    pub(crate) texts: std::collections::HashMap<[u8; 32], super::content::ParticleMeta>,
 }
 
 /// Longest label drawn in the graph. Enough to recognise the sentence you
@@ -245,12 +252,12 @@ impl BrainIndex {
     fn from_vocab(
         vocab: &ParticleIndex,
         focus_by_hash: &std::collections::HashMap<[u8; 32], f32>,
+        texts: std::collections::HashMap<[u8; 32], super::content::ParticleMeta>,
     ) -> Self {
-        let sidecar = super::content::load();
         let (mut labels, mut focus) = (Vec::new(), Vec::new());
         for hash in vocab.anchor() {
-            labels.push(if let Some(text) = sidecar.get(hash) {
-                Some(shorten(text))
+            labels.push(if let Some(text) = texts.get(hash) {
+                Some(shorten(&text.text))
             } else {
                 decode_ascii_particle(hash)
             });
@@ -260,6 +267,7 @@ impl BrainIndex {
             labels,
             focus,
             hashes: vocab.anchor().to_vec(),
+            texts,
         }
     }
 
@@ -325,10 +333,10 @@ fn bar(frac: f32, width: usize) -> String {
 fn hud_text(stats: &BrainStats) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "{} particles   {} axons   {:.1} KB\n",
+        "{} particles   {} axons   {:.1} KB signal data\n",
         stats.particles,
         stats.axons,
-        stats.graph_bytes as f64 / 1024.0
+        stats.signal_bytes as f64 / 1024.0
     ));
     out.push_str(&format!(
         "stake {}   attention {}s   J {:.3}\n",

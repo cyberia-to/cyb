@@ -3,7 +3,7 @@
 //! A standard chain explorer's table: height, time, hashrate, and the pi
 //! supply as of that block, newest first. Tap a row to see what actually
 //! happened in it — the links and transfers its one signal carried. Talks
-//! to the first configured network's own `GET /blocks` / `GET /block/<h>`
+//! to the selected network's `GET /blocks` / `GET /block/<h>`
 //! (soft3/crate/src/node.rs) — local bookkeeping the node keeps for this
 //! page alone, never part of consensus.
 
@@ -15,6 +15,8 @@ use prysm::theme;
 
 use super::WorldState;
 use super::body::BodyLinkHub;
+use super::body::networks::{Endpoint, HttpTransport};
+use super::identity::Identity;
 use crate::shell::chrome::{CHROME_BOTTOM_H, CHROME_TOP_H, ContentRoot};
 
 pub struct OracleWorldPlugin;
@@ -52,6 +54,8 @@ struct BlockDetail {
 
 #[derive(Clone, Debug, Default)]
 struct OracleState {
+    endpoint: Option<Endpoint>,
+    generation: u64,
     height: u64,
     supply: u64,
     root: String,
@@ -73,7 +77,15 @@ impl Oracle {
         self.0.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
-    fn refresh_list(&self, url: String) {
+    fn select_endpoint(&self, endpoint: Option<Endpoint>) {
+        if let Ok(mut s)=self.0.lock() {
+            if s.endpoint!=endpoint { *s=OracleState { endpoint, generation:s.generation+1, version:s.version+1, ..Default::default() }; }
+        }
+    }
+    fn refresh_list(&self, endpoint: Endpoint) {
+        self.select_endpoint(Some(endpoint.clone()));
+        let generation=self.snapshot().generation;
+        let url=endpoint.url.clone();
         let slot = self.0.clone();
         if let Ok(mut s) = slot.lock() {
             s.busy = true;
@@ -82,6 +94,10 @@ impl Oracle {
         std::thread::Builder::new()
             .name("oracle-blocks".into())
             .spawn(move || {
+                if let Err(e)=HttpTransport::new(endpoint).verify() {
+                    if let Ok(mut s)=slot.lock() { if s.generation==generation {s.busy=false;s.error=e;s.version+=1;} }
+                    return;
+                }
                 let agent = super::body::networks::agent_raw();
                 let status = agent
                     .get(&format!("{url}/status"))
@@ -104,6 +120,7 @@ impl Oracle {
                             .flatten()
                     });
                 let mut s = slot.lock().expect("oracle state");
+                if s.generation!=generation {return;}
                 s.busy = false;
                 s.version += 1;
                 match status {
@@ -131,7 +148,9 @@ impl Oracle {
             .expect("spawn oracle-blocks");
     }
 
-    fn open_block(&self, url: String, height: u64) {
+    fn open_block(&self, endpoint: Endpoint, height: u64) {
+        let generation=self.snapshot().generation;
+        let url=endpoint.url;
         let slot = self.0.clone();
         std::thread::Builder::new()
             .name("oracle-block".into())
@@ -145,6 +164,7 @@ impl Oracle {
                 let Some(body) = out else { return };
                 if let Some(detail) = parse_block(&body) {
                     let mut s = slot.lock().expect("oracle state");
+                    if s.generation!=generation {return;}
                     s.details.insert(height, detail);
                     s.version += 1;
                 }
@@ -201,18 +221,19 @@ struct OracleScroll;
 #[derive(Component)]
 struct RowButton(u64);
 
-fn network_url(hub: &BodyLinkHub) -> Option<String> {
-    crate::worlds::sigma::chain::chain_url(&hub.0)
+fn network_endpoint(hub: &BodyLinkHub, who: Option<&Identity>) -> Option<Endpoint> {
+    hub.0.endpoint(&who?.network).ok()
 }
 
 fn enter(
     oracle: Res<Oracle>,
     hub: Option<Res<BodyLinkHub>>,
+    who: Option<Res<Identity>>,
     commands: Commands,
     mut worlds: Query<(&crate::worlds::WorldUi, &mut Visibility)>,
 ) {
     if let Some(hub) = &hub {
-        if let Some(url) = network_url(hub) {
+        if let Some(url) = network_endpoint(hub, who.as_deref()) {
             oracle.refresh_list(url);
         }
     }
@@ -229,7 +250,10 @@ fn poll_list(
     mut wait: Local<f32>,
     oracle: Res<Oracle>,
     hub: Option<Res<BodyLinkHub>>,
+    who: Option<Res<Identity>>,
 ) {
+    let endpoint=hub.as_ref().and_then(|hub|network_endpoint(hub,who.as_deref()));
+    oracle.select_endpoint(endpoint);
     *wait += time.delta_secs();
     if *wait < 12.0 {
         return;
@@ -239,7 +263,7 @@ fn poll_list(
         return;
     }
     if let Some(hub) = &hub {
-        if let Some(url) = network_url(hub) {
+        if let Some(url) = network_endpoint(hub, who.as_deref()) {
             oracle.refresh_list(url);
         }
     }
@@ -268,6 +292,7 @@ fn handle_row_press(
     mut ui: ResMut<OracleUi>,
     oracle: Res<Oracle>,
     hub: Option<Res<BodyLinkHub>>,
+    who: Option<Res<Identity>>,
 ) {
     for (interaction, row) in &interactions {
         if *interaction != Interaction::Pressed {
@@ -280,7 +305,7 @@ fn handle_row_press(
             ui.expanded = Some(height);
             if !oracle.snapshot().details.contains_key(&height) {
                 if let Some(hub) = &hub {
-                    if let Some(url) = network_url(hub) {
+                    if let Some(url) = network_endpoint(hub, who.as_deref()) {
                         oracle.open_block(url, height);
                     }
                 }

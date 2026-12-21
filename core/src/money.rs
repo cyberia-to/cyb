@@ -5,9 +5,11 @@
 
 use std::collections::VecDeque;
 
-use bbg::{NeuronRecord, Particle, QueryProof, balance_key, prove_balances, verify_query};
+use bbg::proof::prove_public_balance;
+use bbg::query_auth::verify_public_balance;
+use bbg::{Particle, QueryProof, balance_key};
 use cyber_hemera::hash as hemera_hash;
-use cybergraph::{ApiError, NeuronId, Signal};
+use cybergraph::{NeuronId, Signal};
 use foculus::{
     BoxMoveRecord, EpochRunner, FinalityEvidence, GENESIS_PREV, PayStatement, RewardClaim,
     SELF_NETWORK, SettleReceipt, TicketPolicy, Tip, TipProver, VdfProof, challenge_from_hash,
@@ -19,7 +21,7 @@ use tru::{Context, FocusingParams, Fx, Link as TruLink};
 /// Per-signal VDF iterations for S_E entropy (P6 rate-limit scale for local settle).
 const SIGNAL_VDF_T: u64 = 16;
 
-use crate::cell::Cell;
+use crate::graph_session::{GraphSession, SessionError};
 use crate::signal::SignalBuilder;
 
 /// Certainty grade (money-loop §3).
@@ -95,9 +97,10 @@ pub struct PayLeg {
     pub valence: i8,
 }
 
-/// Wallet / money loop over a cell for one local neuron.
+/// Wallet / money loop over a session for one local neuron.
 pub struct MoneyWallet {
     pub neuron: NeuronId,
+    network: Particle,
     tip: Tip,
     /// Optional prover that folds each block for light-export (WP1).
     tip_prover: Option<TipProver>,
@@ -108,6 +111,7 @@ pub struct MoneyWallet {
     pub settle_depth: u64,
     /// Pending settle mints waiting for depth (WP6).
     pending_settles: Vec<PendingSettle>,
+    credited_settles: std::collections::BTreeSet<(Particle, Particle)>,
     /// Local private notes (secret, nonce, amount, token) — WP private path.
     notes: Vec<PrivateNote>,
     /// When true (default), pay must carry a verifiable zheng σ.
@@ -140,13 +144,17 @@ pub struct MoneyWallet {
 }
 
 /// Owned private note (local wallet material).
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
 pub struct PrivateNote {
     pub secret: [u8; 32],
     pub nonce: u64,
     pub amount: u64,
     pub token: Particle,
     pub commitment: Particle,
+}
+impl std::fmt::Debug for PrivateNote {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { f.write_str("PrivateNote([redacted])") }
 }
 
 #[derive(Clone, Debug)]
@@ -165,7 +173,8 @@ pub enum MoneyError {
         have: u64,
         need: u64,
     },
-    Graph(ApiError),
+    Graph(SessionError),
+    Ledger(tok::LedgerError),
     OpeningFailed,
     OpeningUnverified,
     DoubleSpend,
@@ -174,6 +183,8 @@ pub enum MoneyError {
     ProofFailed,
     ProofInvalid,
     NoteNotFound,
+    NoteNonceExhausted,
+    PrivateStorage(String),
     /// No pending claims to settle.
     NothingToSettle,
     /// foculus settle failed (empty, no tickets, …).
@@ -181,15 +192,73 @@ pub enum MoneyError {
 }
 
 impl MoneyWallet {
+    /// Rebuild local settlement bookkeeping from the same committed history as
+    /// the public balances. Secret notes remain the vault's responsibility.
+    pub fn restore(neuron: NeuronId, session: &GraphSession) -> Result<Self, MoneyError> {
+        use cybergraph::native::{Event, Operation, decode_operation};
+        let mut wallet = Self::new(neuron);
+        let bootstrap = *hemera_hash(b"cyb/local-bootstrap/v1").as_bytes();
+        let mut cursor = None;
+        loop {
+            let page = session
+                .node()
+                .history(cursor, 64)
+                .map_err(|e| MoneyError::Graph(e.into()))?;
+            if page.is_empty() {
+                break;
+            }
+            for (receipt, command) in page {
+                if let Operation::Events(events) =
+                    decode_operation(&command).map_err(|e| MoneyError::Graph(e.into()))?
+                {
+                    for event in events {
+                        if let Event::LocalCredit {
+                            neuron: owner,
+                            token,
+                            amount,
+                            reason,
+                            ..
+                        } = event
+                        {
+                            if owner == neuron
+                                && reason != bootstrap
+                                && amount > 0
+                                && wallet.credited_settles.insert((token, reason))
+                            {
+                                wallet
+                                    .tok_ledger
+                                    .as_mut()
+                                    .unwrap()
+                                    .mint_batch(token, &[(neuron, amount)])
+                                    .map_err(MoneyError::Ledger)?;
+                                wallet.pending_settles.push(PendingSettle {
+                                    token,
+                                    amount,
+                                    reason,
+                                    mint_height: receipt.height,
+                                });
+                            }
+                        }
+                    }
+                }
+                cursor = Some(receipt.position);
+            }
+        }
+        wallet.sync_tip_local(session);
+        Ok(wallet)
+    }
+
     pub fn new(neuron: NeuronId) -> Self {
         Self {
             neuron,
+            network: SELF_NETWORK,
             tip: Tip::untrusted(),
             tip_prover: None,
             events: VecDeque::new(),
             finals: Vec::new(),
             settle_depth: 2,
             pending_settles: Vec::new(),
+            credited_settles: Default::default(),
             notes: Vec::new(),
             require_pay_proof: true,
             pending_claims: Vec::new(),
@@ -207,6 +276,12 @@ impl MoneyWallet {
         }
     }
 
+    /// Bind newly built signals before their content ID and proof are produced.
+    pub fn with_network(mut self, network: Particle) -> Self {
+        self.network = network;
+        self
+    }
+
     /// Enable / replace the tok mint ledger for conservation tracking.
     pub fn with_tok_ledger(mut self, ledger: tok::MintLedger) -> Self {
         self.tok_ledger = Some(ledger);
@@ -219,10 +294,14 @@ impl MoneyWallet {
         self
     }
 
-    pub fn sync_tip_local(&mut self, cell: &Cell) {
-        let mut ck = cell.graph.bbg.checkpoint.advance(&cell.graph.bbg.state);
-        ck.root = cell.graph.bbg.state.root();
-        ck.height = cell.graph.bbg.state.height;
+    pub fn sync_tip_local(&mut self, session: &GraphSession) {
+        let mut ck = session
+            .graph()
+            .bbg
+            .checkpoint
+            .advance(&session.graph().bbg.state);
+        ck.root = session.graph().bbg.state.root();
+        ck.height = session.graph().bbg.state.height;
         self.tip = Tip::from_local(&ck);
         self.events.push_back(MoneyEvent::TipAdvanced {
             root: self.tip.root,
@@ -257,9 +336,10 @@ impl MoneyWallet {
         self.finals.iter().find(|e| e.signal_id == *signal_id)
     }
 
-    pub fn balance(&self, cell: &Cell, owner: &NeuronId, token: &Particle) -> u64 {
+    pub fn balance(&self, session: &GraphSession, owner: &NeuronId, token: &Particle) -> u64 {
         let key = balance_key(owner, token);
-        cell.graph
+        session
+            .graph()
             .bbg
             .state
             .balances
@@ -271,54 +351,40 @@ impl MoneyWallet {
     /// WP2: open balance against grade-4 tip.
     pub fn open_balance(
         &self,
-        cell: &Cell,
+        session: &GraphSession,
         owner: &NeuronId,
         token: &Particle,
     ) -> Result<(u64, QueryProof), MoneyError> {
         if !self.tip.grade4() {
             return Err(MoneyError::TipNotTrusted);
         }
-        let proof =
-            prove_balances(&cell.graph.bbg.state, owner, token).ok_or(MoneyError::OpeningFailed)?;
-        if !verify_query(&proof) {
-            return Err(MoneyError::OpeningUnverified);
-        }
-        Ok((self.balance(cell, owner, token), proof))
+        let proof = prove_public_balance(&session.graph().bbg.state, owner, token)
+            .ok_or(MoneyError::OpeningFailed)?;
+        let amount = verify_public_balance(&proof, &self.tip.root, owner, token)
+            .ok_or(MoneyError::OpeningUnverified)?;
+        Ok((amount, proof))
     }
 
-    /// Genesis fund (tests / bootstrap).
-    pub fn fund_for_test(&mut self, cell: &mut Cell, token: Particle, amount: u64) {
-        let key = balance_key(&self.neuron, &token);
-        *cell.graph.bbg.state.balances.entry(key).or_insert(0) += amount;
-        cell.graph
-            .bbg
-            .state
-            .neurons
-            .entry(self.neuron)
-            .or_insert(NeuronRecord {
-                focus: 0,
-                karma: 0,
-                stake: 0,
-            })
-            .focus = cell
-            .graph
-            .bbg
-            .state
-            .neurons
-            .get(&self.neuron)
-            .map(|n| n.focus)
-            .unwrap_or(0)
-            .saturating_add(amount.saturating_mul(2));
-        cell.graph.bbg.state.refresh_root();
-        cell.graph.bbg.checkpoint.root = cell.graph.bbg.state.root();
-        cell.graph.bbg.checkpoint.height = cell.graph.bbg.state.height;
-        self.sync_tip_local(cell);
+    /// Explicit local bootstrap credit. The stable reason makes reopen/retry idempotent.
+    pub fn fund_for_test(
+        &mut self,
+        session: &mut GraphSession,
+        token: Particle,
+        amount: u64,
+    ) -> Result<(), MoneyError> {
+        let reason = *hemera_hash(b"cyb/local-bootstrap/v1").as_bytes();
+        let focus = amount.checked_mul(2).ok_or(MoneyError::ProofInvalid)?;
+        session
+            .credit_local(self.neuron, token, amount, focus, reason)
+            .map_err(MoneyError::Graph)?;
+        self.sync_tip_local(session);
         self.events.push_back(MoneyEvent::BalanceUpdated {
             neuron: self.neuron,
             token,
-            amount: self.balance(cell, &self.neuron, &token),
+            amount: self.balance(session, &self.neuron, &token),
             tip_height: self.tip.height,
         });
+        Ok(())
     }
 
     /// Multi-payee pay (WP3). Optional nullifiers for private legs.
@@ -326,9 +392,21 @@ impl MoneyWallet {
     /// Issues FinalityEvidence on success (WP4+ nullifier binding).
     pub fn pay(
         &mut self,
-        cell: &mut Cell,
+        session: &mut GraphSession,
         legs: &[PayLeg],
         box_moves: &[BoxMoveRecord],
+    ) -> Result<(Particle, FinalityEvidence), MoneyError> {
+        self.pay_prepared(session,legs,box_moves,|_|Ok(()))
+    }
+
+    /// The durable wallet journals the exact effect here, after all proof and
+    /// payment validation but before the local graph can observe it.
+    pub(crate) fn pay_prepared(
+        &mut self,
+        session: &mut GraphSession,
+        legs: &[PayLeg],
+        box_moves: &[BoxMoveRecord],
+        prepare: impl FnOnce(&Signal)->Result<(),MoneyError>,
     ) -> Result<(Particle, FinalityEvidence), MoneyError> {
         if !self.tip.grade4() {
             return Err(MoneyError::TipNotTrusted);
@@ -338,7 +416,7 @@ impl MoneyWallet {
         }
         for leg in legs {
             if leg.from == self.neuron {
-                let have = self.balance(cell, &self.neuron, &leg.token);
+                let have = self.balance(session, &self.neuron, &leg.token);
                 if have < leg.amount {
                     return Err(MoneyError::InsufficientBalance {
                         have,
@@ -348,7 +426,7 @@ impl MoneyWallet {
             }
         }
 
-        let (step, prev) = cell_tip(cell, &self.neuron);
+        let (step, prev) = session_tip(session, &self.neuron);
         let mut builder = SignalBuilder::new(self.neuron);
         for leg in legs {
             builder = builder.link(leg.from, leg.to, leg.token, leg.amount, leg.valence);
@@ -356,9 +434,9 @@ impl MoneyWallet {
         let mut sig = builder.build();
         sig.step = step;
         sig.prev = prev;
-        sig.network = SELF_NETWORK;
+        sig.network = self.network;
         sig.box_moves = box_moves.to_vec();
-        sig.height = cell.graph.bbg.state.height;
+        sig.height = session.graph().bbg.state.height;
 
         // content_id before proof (proof not in content_id hash today)
         let content_id = sig.content_id();
@@ -378,9 +456,11 @@ impl MoneyWallet {
 
         let nullifiers: Vec<_> = box_moves.iter().map(|m| m.nullifier).collect();
 
-        let signal_id = match cell.commit_public(sig) {
+        prepare(&sig)?;
+
+        let signal_id = match session.commit_public(sig) {
             Ok(id) => id,
-            Err(ApiError::BbgRejected(bbg::InsertError::DoubleSpend)) => {
+            Err(SessionError::DoubleSpend) => {
                 self.events.push_back(MoneyEvent::FinalityFailed {
                     signal: content_id,
                     reason: "double spend",
@@ -397,7 +477,7 @@ impl MoneyWallet {
         };
 
         // Advance tip; optional fold for light export.
-        self.after_state_change(cell);
+        self.after_state_change(session);
 
         let evidence = FinalityEvidence::issue_local(content_id, &self.tip, &nullifiers);
         if !evidence.verify(&self.tip) {
@@ -438,7 +518,7 @@ impl MoneyWallet {
             self.events.push_back(MoneyEvent::BalanceUpdated {
                 neuron: self.neuron,
                 token: leg.token,
-                amount: self.balance(cell, &self.neuron, &leg.token),
+                amount: self.balance(session, &self.neuron, &leg.token),
                 tip_height: self.tip.height,
             });
         }
@@ -484,7 +564,7 @@ impl MoneyWallet {
     /// Spend a private note: nullifier + optional change commitment (WP private).
     pub fn spend_private_note(
         &mut self,
-        cell: &mut Cell,
+        session: &mut GraphSession,
         commitment: &Particle,
         to: Particle,
         send_amount: u64,
@@ -494,10 +574,9 @@ impl MoneyWallet {
             .iter()
             .position(|n| n.commitment == *commitment)
             .ok_or(MoneyError::NoteNotFound)?;
-        let note = self.notes.remove(idx);
+        let note = self.notes[idx].clone();
         if note.amount < send_amount {
             let have = note.amount;
-            self.notes.insert(idx, note);
             return Err(MoneyError::InsufficientBalance {
                 have,
                 need: send_amount,
@@ -509,16 +588,17 @@ impl MoneyWallet {
             nullifier,
             commitment: None,
         }];
-        if change > 0 {
-            let new_nonce = note.nonce + 1;
-            let new_note = self.mint_private_note(note.token, change, note.secret, new_nonce);
-            moves[0].commitment = Some((new_note.commitment, change));
-        }
+        let change_note = if change > 0 {
+            let nonce = note.nonce.checked_add(1).ok_or(MoneyError::NoteNonceExhausted)?;
+            let commitment = Self::note_commitment(&note.secret, nonce, change, &note.token);
+            moves[0].commitment = Some((commitment, change));
+            Some(PrivateNote { secret: note.secret, nonce, amount: change, token: note.token, commitment })
+        } else { None };
         // Public balance leg: credit recipient from a zero-from public mint path
         // is not used — private spend only gates nullifier; amount also moves public
         // box from self for observability of the payment amount.
-        self.pay(
-            cell,
+        let receipt = self.pay(
+            session,
             &[PayLeg {
                 from: self.neuron,
                 to,
@@ -527,7 +607,10 @@ impl MoneyWallet {
                 valence: 0,
             }],
             &moves,
-        )
+        )?;
+        self.notes.remove(idx);
+        if let Some(change) = change_note { self.notes.push(change); }
+        Ok(receipt)
     }
 
     pub fn private_notes(&self) -> &[PrivateNote] {
@@ -536,13 +619,13 @@ impl MoneyWallet {
 
     pub fn send(
         &mut self,
-        cell: &mut Cell,
+        session: &mut GraphSession,
         to: Particle,
         token: Particle,
         amount: u64,
     ) -> Result<(Particle, FinalityEvidence), MoneyError> {
         self.pay(
-            cell,
+            session,
             &[PayLeg {
                 from: self.neuron,
                 to,
@@ -566,7 +649,7 @@ impl MoneyWallet {
     /// Receive path: observe applied signal with optional finality check (WP4).
     pub fn observe_signal(
         &mut self,
-        cell: &Cell,
+        session: &GraphSession,
         signal: &Signal,
         evidence: Option<&FinalityEvidence>,
     ) -> Result<(), MoneyError> {
@@ -599,7 +682,7 @@ impl MoneyWallet {
                 self.events.push_back(MoneyEvent::BalanceUpdated {
                     neuron: self.neuron,
                     token: leg.token,
-                    amount: self.balance(cell, &self.neuron, &leg.token),
+                    amount: self.balance(session, &self.neuron, &leg.token),
                     tip_height: self.tip.height,
                 });
             }
@@ -612,7 +695,7 @@ impl MoneyWallet {
     /// low-level credit after the amount is known.
     pub fn mint_settle_reward(
         &mut self,
-        cell: &mut Cell,
+        session: &mut GraphSession,
         token: Particle,
         amount: u64,
         reason: Particle,
@@ -623,11 +706,29 @@ impl MoneyWallet {
         if amount == 0 {
             return Ok(());
         }
-        let key = balance_key(&self.neuron, &token);
-        *cell.graph.bbg.state.balances.entry(key).or_insert(0) += amount;
-        cell.graph.bbg.state.refresh_root();
-        self.after_state_change(cell);
-        let h = self.tip.height;
+        if self.credited_settles.contains(&(token, reason)) {
+            session
+                .credit_local(self.neuron, token, amount, 0, reason)
+                .map_err(MoneyError::Graph)?;
+            return Ok(());
+        }
+        let mut next_ledger = self.tok_ledger.clone();
+        if let Some(ledger) = next_ledger.as_mut() {
+            ledger
+                .total_minted(&token)
+                .checked_add(amount)
+                .ok_or(MoneyError::ProofInvalid)?;
+            ledger
+                .mint_batch(token, &[(self.neuron, amount)])
+                .map_err(MoneyError::Ledger)?;
+        }
+        let receipt = session
+            .credit_local(self.neuron, token, amount, 0, reason)
+            .map_err(MoneyError::Graph)?;
+        self.credited_settles.insert((token, reason));
+        self.tok_ledger = next_ledger;
+        self.after_state_change(session);
+        let h = receipt.height;
         self.pending_settles.push(PendingSettle {
             token,
             amount,
@@ -644,7 +745,7 @@ impl MoneyWallet {
         self.events.push_back(MoneyEvent::BalanceUpdated {
             neuron: self.neuron,
             token,
-            amount: self.balance(cell, &self.neuron, &token),
+            amount: self.balance(session, &self.neuron, &token),
             tip_height: h,
         });
         Ok(())
@@ -654,7 +755,7 @@ impl MoneyWallet {
     /// with clock-B escrow. `reason` defaults to receipt_hash.
     pub fn apply_settle_receipt(
         &mut self,
-        cell: &mut Cell,
+        session: &mut GraphSession,
         receipt: &SettleReceipt,
         token: Particle,
     ) -> Result<u64, MoneyError> {
@@ -668,11 +769,7 @@ impl MoneyWallet {
         if amount == 0 {
             return Ok(0);
         }
-        // Tok PLUMB ledger: this neuron's mint leg only (multi-wallet safe).
-        if let Some(led) = self.tok_ledger.as_mut() {
-            let _ = led.mint_batch(token, &[(self.neuron, amount)]);
-        }
-        self.mint_settle_reward(cell, token, amount, receipt.receipt_hash)?;
+        self.mint_settle_reward(session, token, amount, receipt.receipt_hash)?;
         Ok(amount)
     }
 
@@ -697,7 +794,7 @@ impl MoneyWallet {
     /// bound to the signal id, and enqueues it for the next settle.
     pub fn link_for_reward(
         &mut self,
-        cell: &mut Cell,
+        session: &mut GraphSession,
         from: Particle,
         to: Particle,
         amount: u64,
@@ -707,7 +804,7 @@ impl MoneyWallet {
             // Allow tip bootstrap via fund_for_test; otherwise require grade 4.
             return Err(MoneyError::TipNotTrusted);
         }
-        let (step, prev) = match cell.graph.chains.get(&self.neuron) {
+        let (step, prev) = match session.graph().chains.get(&self.neuron) {
             Some(chain) if !chain.entries.is_empty() => {
                 let step = chain.entries.len() as u64;
                 let prev = chain.entries[&(step - 1)].hash();
@@ -720,8 +817,9 @@ impl MoneyWallet {
             .build();
         sig.step = step;
         sig.prev = prev;
-        let signal_id = cell.commit_public(sig).map_err(MoneyError::Graph)?;
-        self.after_state_change(cell);
+        sig.network = self.network;
+        let signal_id = session.commit_public(sig).map_err(MoneyError::Graph)?;
+        self.after_state_change(session);
 
         // Tru link for attribution (neuron = author).
         let mut tlink = TruLink::stake(from, to, amount as u128);
@@ -744,7 +842,7 @@ impl MoneyWallet {
     /// freeze → outer VDF beacon over signal VDFs → tickets → HyperNova σ → mint.
     pub fn settle_pending_rewards(
         &mut self,
-        cell: &mut Cell,
+        session: &mut GraphSession,
         extra_claims: &[RewardClaim],
     ) -> Result<(SettleReceipt, u64), MoneyError> {
         if !self.tip.grade4() {
@@ -820,7 +918,7 @@ impl MoneyWallet {
             return Err(MoneyError::ProofInvalid);
         }
 
-        let minted = self.apply_settle_receipt(cell, &receipt, token)?;
+        let minted = self.apply_settle_receipt(session, &receipt, token)?;
         // Clear local claims that appear in this settle (by id).
         let settled_ids: std::collections::HashSet<_> = claims.iter().map(|c| c.id).collect();
         self.pending_claims.retain(|c| !settled_ids.contains(&c.id));
@@ -833,14 +931,14 @@ impl MoneyWallet {
     /// One-shot product path: link → ticket settle → mint local share.
     pub fn link_and_settle(
         &mut self,
-        cell: &mut Cell,
+        session: &mut GraphSession,
         from: Particle,
         to: Particle,
         amount: u64,
         valence: i8,
     ) -> Result<(Particle, SettleReceipt, u64), MoneyError> {
-        let sid = self.link_for_reward(cell, from, to, amount, valence)?;
-        let (rec, minted) = self.settle_pending_rewards(cell, &[])?;
+        let sid = self.link_for_reward(session, from, to, amount, valence)?;
+        let (rec, minted) = self.settle_pending_rewards(session, &[])?;
         Ok((sid, rec, minted))
     }
 
@@ -868,12 +966,16 @@ impl MoneyWallet {
     /// Finalize a block: bump height, fold tip prover.
     /// When [`auto_settle`](Self::auto_settle) and claims are pending, settles.
     /// Call [`mature_settles`] afterward to harvest clock-B credits.
-    pub fn finalize_block(&mut self, cell: &mut Cell) {
-        cell.graph.bbg.finalize_block();
-        self.after_state_change(cell);
+    pub fn finalize_block(&mut self, session: &mut GraphSession) -> Result<(), MoneyError> {
+        let signal = session.prepare_signal(self.neuron, self.network, []);
+        session
+            .commit_public(signal)
+            .map_err(MoneyError::Graph)?;
+        self.after_state_change(session);
         if self.auto_settle && !self.pending_claims.is_empty() {
-            let _ = self.settle_pending_rewards(cell, &[]);
+            self.settle_pending_rewards(session, &[])?;
         }
+        Ok(())
     }
 
     /// Export light-joinable tip if prover is enabled (WP1).
@@ -882,40 +984,44 @@ impl MoneyWallet {
         prover.seal_tip().ok()
     }
 
-    fn after_state_change(&mut self, cell: &Cell) {
-        let root = cell.graph.bbg.state.root();
-        let height = cell.graph.bbg.state.height;
+    fn after_state_change(&mut self, session: &GraphSession) {
+        let root = session.graph().bbg.state.root();
+        let height = session.graph().bbg.state.height;
         if let Some(prover) = self.tip_prover.as_mut() {
             // Bind BBG root-leaves hash into the fold (production-shaped tip).
-            let leaves = root_leaves_hash(cell);
+            let leaves = root_leaves_hash(session);
             let _ = prover.fold_block(height, root, leaves);
             if let Ok(t) = prover.seal_tip() {
                 self.tip = t;
             } else {
-                self.sync_tip_local(cell);
+                self.sync_tip_local(session);
             }
         } else {
-            self.sync_tip_local(cell);
+            self.sync_tip_local(session);
         }
     }
 }
 
 /// Hemera over zheng RootLeaves bytes — stable block identity for tip fold.
-fn root_leaves_hash(cell: &Cell) -> Particle {
+fn root_leaves_hash(session: &GraphSession) -> Particle {
     use cyber_hemera::hash as hemera_hash;
-    let leaves = cell.graph.bbg.state.root_leaves();
-    // RootLeaves is a typed structure; hash its debug-stable field layout via root again
-    // plus height to distinguish empty graphs that share roots.
-    let mut buf = [0u8; 40];
-    buf[..32].copy_from_slice(&cell.graph.bbg.state.root());
-    buf[32..].copy_from_slice(&cell.graph.bbg.state.height.to_le_bytes());
-    let _ = leaves; // reserved: encode full leaf vector when wire format freezes
+    let leaves = session.graph().bbg.state.root_leaves();
+    let mut buf = b"cyb/root-leaves/v1:".to_vec();
+    for leaf in leaves
+        .dims
+        .iter()
+        .chain([&leaves.a, &leaves.n, &leaves.stats])
+    {
+        for field in leaf {
+            buf.extend(field.as_u64().to_le_bytes());
+        }
+    }
     let h = hemera_hash(&buf);
     *h.as_bytes().first_chunk::<32>().unwrap_or(&[0u8; 32])
 }
 
-fn cell_tip(cell: &Cell, neuron: &NeuronId) -> (u64, Particle) {
-    match cell.graph.chains.get(neuron) {
+fn session_tip(session: &GraphSession, neuron: &NeuronId) -> (u64, Particle) {
+    match session.graph().chains.get(neuron) {
         Some(chain) if !chain.entries.is_empty() => {
             let step = chain.entries.len() as u64;
             let prev = chain.entries[&(step - 1)].hash();
@@ -942,15 +1048,15 @@ mod tests {
 
     #[test]
     fn send_receive_multi_payee_finality() {
-        let mut cell = Cell::ephemeral();
+        let mut session = GraphSession::ephemeral();
         let mut w_alice = MoneyWallet::new(alice());
         let mut w_bob = MoneyWallet::new(bob());
 
-        w_alice.fund_for_test(&mut cell, token(), 1_000);
+        w_alice.fund_for_test(&mut session, token(), 1_000).unwrap();
         let carol: Particle = [3u8; 32];
         let (sig, ev) = w_alice
             .pay(
-                &mut cell,
+                &mut session,
                 &[
                     PayLeg {
                         from: alice(),
@@ -971,15 +1077,15 @@ mod tests {
             )
             .unwrap();
         assert!(ev.verify(w_alice.tip()));
-        assert_eq!(w_alice.balance(&cell, &alice(), &token()), 600);
+        assert_eq!(w_alice.balance(&session, &alice(), &token()), 600);
 
-        w_bob.sync_tip_local(&cell);
-        let signal = cell
+        w_bob.sync_tip_local(&session);
+        let signal = session
             .signals()
             .into_iter()
             .find(|s| s.neuron == alice())
             .unwrap();
-        w_bob.observe_signal(&cell, signal, Some(&ev)).unwrap();
+        w_bob.observe_signal(&session, signal, Some(&ev)).unwrap();
         assert!(
             w_bob
                 .drain_events()
@@ -991,16 +1097,16 @@ mod tests {
 
     #[test]
     fn double_spend_nullifier_rejected() {
-        let mut cell = Cell::ephemeral();
+        let mut session = GraphSession::ephemeral();
         let mut w = MoneyWallet::new(alice());
-        w.fund_for_test(&mut cell, token(), 100);
+        w.fund_for_test(&mut session, token(), 100).unwrap();
         let n = MoneyWallet::nullifier(&[9u8; 32], 1);
         let mv = BoxMoveRecord {
             nullifier: n,
             commitment: Some(([8u8; 32], 50)),
         };
         w.pay(
-            &mut cell,
+            &mut session,
             &[PayLeg {
                 from: alice(),
                 to: bob(),
@@ -1013,7 +1119,7 @@ mod tests {
         .unwrap();
         let err = w
             .pay(
-                &mut cell,
+                &mut session,
                 &[PayLeg {
                     from: alice(),
                     to: bob(),
@@ -1029,33 +1135,36 @@ mod tests {
 
     #[test]
     fn light_fold_tip_open_and_advance() {
-        let mut cell = Cell::ephemeral();
+        let mut session = GraphSession::ephemeral();
         let mut w = MoneyWallet::new(alice()).with_tip_prover();
-        w.fund_for_test(&mut cell, token(), 42);
-        w.finalize_block(&mut cell);
+        w.fund_for_test(&mut session, token(), 42).unwrap();
+        w.finalize_block(&mut session).unwrap();
         let light = w.export_light_tip().expect("light tip");
         assert_eq!(light.trust, TipTrust::FoldDecided);
         let mut w2 = MoneyWallet::new(alice());
         w2.set_tip(light);
-        let (amt, proof) = w2.open_balance(&cell, &alice(), &token()).unwrap();
+        let (amt, proof) = w2.open_balance(&session, &alice(), &token()).unwrap();
         assert_eq!(amt, 42);
-        assert!(verify_query(&proof));
+        assert_eq!(
+            verify_public_balance(&proof, &w2.tip.root, &alice(), &token()),
+            Some(42)
+        );
     }
 
     #[test]
     fn settle_reward_matures_after_depth() {
-        let mut cell = Cell::ephemeral();
+        let mut session = GraphSession::ephemeral();
         let mut w = MoneyWallet::new(alice());
         w.settle_depth = 2;
-        w.fund_for_test(&mut cell, token(), 0);
+        w.fund_for_test(&mut session, token(), 0).unwrap();
         let reason = [4u8; 32];
-        w.mint_settle_reward(&mut cell, token(), 25, reason)
+        w.mint_settle_reward(&mut session, token(), 25, reason)
             .unwrap();
         let mint_h = w.tip().height;
         assert!(!w.settle_mature(&reason));
         // need tip.height >= mint_h + settle_depth
         while w.tip().height < mint_h + w.settle_depth {
-            w.finalize_block(&mut cell);
+            w.finalize_block(&mut session).unwrap();
         }
         assert!(
             w.tip().height >= mint_h + w.settle_depth,
@@ -1067,37 +1176,37 @@ mod tests {
         let ready = w.mature_settles();
         assert_eq!(ready, vec![(token(), 25, reason)]);
         assert!(w.settle_mature(&reason));
-        assert_eq!(w.balance(&cell, &alice(), &token()), 25);
+        assert_eq!(w.balance(&session, &alice(), &token()), 25);
     }
 
     #[test]
     fn open_balance_requires_grade4() {
-        let cell = Cell::ephemeral();
+        let session = GraphSession::ephemeral();
         let w = MoneyWallet::new(alice());
         assert!(matches!(
-            w.open_balance(&cell, &alice(), &token()),
+            w.open_balance(&session, &alice(), &token()),
             Err(MoneyError::TipNotTrusted)
         ));
     }
 
     #[test]
     fn observe_rejects_bad_finality() {
-        let mut cell = Cell::ephemeral();
+        let mut session = GraphSession::ephemeral();
         let mut w_alice = MoneyWallet::new(alice());
         let mut w_bob = MoneyWallet::new(bob());
-        w_alice.fund_for_test(&mut cell, token(), 100);
-        let (sig, ev) = w_alice.send(&mut cell, bob(), token(), 10).unwrap();
-        w_bob.sync_tip_local(&cell);
+        w_alice.fund_for_test(&mut session, token(), 100).unwrap();
+        let (sig, ev) = w_alice.send(&mut session, bob(), token(), 10).unwrap();
+        w_bob.sync_tip_local(&session);
         // tamper evidence
         let mut bad = ev.clone();
         bad.binding = [0u8; 32];
-        let signal = cell
+        let signal = session
             .signals()
             .into_iter()
             .find(|s| s.neuron == alice())
             .unwrap();
         assert!(matches!(
-            w_bob.observe_signal(&cell, signal, Some(&bad)),
+            w_bob.observe_signal(&session, signal, Some(&bad)),
             Err(MoneyError::FinalityRejected)
         ));
         let _ = sig;
@@ -1111,10 +1220,10 @@ mod tests {
 
     #[test]
     fn pay_attaches_verifiable_proof() {
-        let mut cell = Cell::ephemeral();
+        let mut session = GraphSession::ephemeral();
         let mut w = MoneyWallet::new(alice());
-        w.fund_for_test(&mut cell, token(), 100);
-        let (cid, ev) = w.send(&mut cell, bob(), token(), 10).unwrap();
+        w.fund_for_test(&mut session, token(), 100).unwrap();
+        let (cid, ev) = w.send(&mut session, bob(), token(), 10).unwrap();
         assert!(ev.verify(w.tip()));
         // content-bound finality includes empty nullifier set
         assert_eq!(ev.signal_id, cid);
@@ -1125,9 +1234,9 @@ mod tests {
         use foculus::verify_live_receipt;
         use tru::Link;
 
-        let mut cell = Cell::ephemeral();
+        let mut session = GraphSession::ephemeral();
         let mut w = MoneyWallet::new(alice());
-        w.fund_for_test(&mut cell, token(), 0);
+        w.fund_for_test(&mut session, token(), 0).unwrap();
         w.settle_depth = 1;
         w.reward_budget = 400;
         w.reward_token = token();
@@ -1146,7 +1255,7 @@ mod tests {
         ]);
 
         let (sid, rec, minted) = w
-            .link_and_settle(&mut cell, h(2), h(1), 8000, 1)
+            .link_and_settle(&mut session, h(2), h(1), 8000, 1)
             .expect("link_and_settle");
         assert_ne!(sid, [0u8; 32]);
         assert!(verify_receipt(&rec));
@@ -1158,12 +1267,12 @@ mod tests {
         assert!(rec.ticket_seal.is_some());
         assert!(rec.fold_seal.is_some());
         assert_eq!(minted, 400);
-        assert_eq!(w.balance(&cell, &alice(), &token()), 400);
+        assert_eq!(w.balance(&session, &alice(), &token()), 400);
         assert!(w.pending_claims().is_empty());
         // clock B maturity
         let mint_h = w.tip().height;
         while w.tip().height < mint_h + w.settle_depth {
-            w.finalize_block(&mut cell);
+            w.finalize_block(&mut session).unwrap();
         }
         let ready = w.mature_settles();
         assert_eq!(ready[0].1, 400);
@@ -1177,9 +1286,9 @@ mod tests {
     fn auto_settle_on_finalize() {
         use tru::Link;
 
-        let mut cell = Cell::ephemeral();
+        let mut session = GraphSession::ephemeral();
         let mut w = MoneyWallet::new(alice());
-        w.fund_for_test(&mut cell, token(), 0);
+        w.fund_for_test(&mut session, token(), 0).unwrap();
         w.auto_settle = true;
         w.use_tickets = true;
         w.reward_budget = 250;
@@ -1194,13 +1303,13 @@ mod tests {
             Link::stake(h(2), h(3), 100),
             Link::stake(h(3), h(1), 100),
         ]);
-        w.link_for_reward(&mut cell, h(2), h(1), 5000, 1)
+        w.link_for_reward(&mut session, h(2), h(1), 5000, 1)
             .expect("link");
         assert_eq!(w.pending_claims().len(), 1);
         // finalize triggers auto settle
-        w.finalize_block(&mut cell);
+        w.finalize_block(&mut session).unwrap();
         assert!(w.pending_claims().is_empty());
-        assert_eq!(w.balance(&cell, &alice(), &token()), 250);
+        assert_eq!(w.balance(&session, &alice(), &token()), 250);
     }
 
     #[test]
@@ -1208,9 +1317,9 @@ mod tests {
         use foculus::{GENESIS_PREV, claim_from_links, settle_epoch, verify_receipt};
         use tru::{Context, FocusingParams, Link};
 
-        let mut cell = Cell::ephemeral();
+        let mut session = GraphSession::ephemeral();
         let mut w = MoneyWallet::new(alice());
-        w.fund_for_test(&mut cell, token(), 0);
+        w.fund_for_test(&mut session, token(), 0).unwrap();
         w.settle_depth = 1;
 
         // Base graph (existing structure) + alice's contributing link.
@@ -1245,16 +1354,16 @@ mod tests {
         assert_eq!(foculus::share_of(&rec, &alice()), 500);
 
         let minted = w
-            .apply_settle_receipt(&mut cell, &rec, token())
+            .apply_settle_receipt(&mut session, &rec, token())
             .expect("apply_settle_receipt");
         assert_eq!(minted, 500);
-        assert_eq!(w.balance(&cell, &alice(), &token()), 500);
+        assert_eq!(w.balance(&session, &alice(), &token()), 500);
 
         // Clock-B escrow: not mature until settle_depth blocks pass.
         assert!(!w.settle_mature(&rec.receipt_hash));
         let mint_h = w.tip().height;
         while w.tip().height < mint_h + w.settle_depth {
-            w.finalize_block(&mut cell);
+            w.finalize_block(&mut session).unwrap();
         }
         let ready = w.mature_settles();
         assert_eq!(ready, vec![(token(), 500, rec.receipt_hash)]);
@@ -1272,14 +1381,29 @@ mod tests {
     }
 
     #[test]
+    fn failed_private_payment_preserves_note_without_minting_change() {
+        let mut session = GraphSession::ephemeral();
+        let mut wallet = MoneyWallet::new(alice());
+        let note = wallet.mint_private_note(token(), 40, [9;32], 1);
+        assert!(wallet.spend_private_note(&mut session, &note.commitment, bob(), 15).is_err());
+        assert_eq!(wallet.private_notes().len(), 1);
+        assert_eq!(wallet.private_notes()[0].commitment, note.commitment);
+        assert_eq!(wallet.private_notes()[0].amount, 40);
+        let overflow = wallet.mint_private_note(token(), 40, [8;32], u64::MAX);
+        assert!(matches!(wallet.spend_private_note(&mut session, &overflow.commitment, bob(), 15),
+            Err(MoneyError::NoteNonceExhausted)));
+        assert_eq!(wallet.private_notes().len(), 2);
+    }
+
+    #[test]
     fn private_note_spend_uses_nullifier() {
-        let mut cell = Cell::ephemeral();
+        let mut session = GraphSession::ephemeral();
         let mut w = MoneyWallet::new(alice());
-        w.fund_for_test(&mut cell, token(), 100);
+        w.fund_for_test(&mut session, token(), 100).unwrap();
         let note = w.mint_private_note(token(), 40, [9u8; 32], 1);
         assert_eq!(w.private_notes().len(), 1);
         let (cid, ev) = w
-            .spend_private_note(&mut cell, &note.commitment, bob(), 15)
+            .spend_private_note(&mut session, &note.commitment, bob(), 15)
             .unwrap();
         assert!(ev.verify(w.tip()));
         // change note remains
@@ -1294,7 +1418,7 @@ mod tests {
             commitment: note.commitment,
         });
         let err = w
-            .spend_private_note(&mut cell, &note.commitment, bob(), 5)
+            .spend_private_note(&mut session, &note.commitment, bob(), 5)
             .unwrap_err();
         assert!(matches!(err, MoneyError::DoubleSpend));
         let _ = cid;

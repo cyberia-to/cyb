@@ -1,6 +1,6 @@
 # cyb
 
-**cyb** is the immortal robot — soft3 cell GUI and runtime from [cyberia](https://github.com/cyberia-to).
+**cyb** is the immortal robot — soft3 GUI and neuron/prog host from [cyberia](https://github.com/cyberia-to).
 
 This crates.io entry reserves the `cyb` package name. The full application (Bevy shell, money loop, worlds) lives in the monorepo:
 

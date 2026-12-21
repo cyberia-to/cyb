@@ -1,4 +1,4 @@
-//! `snapshot` — the cell, written as a `.graph` container.
+//! `snapshot` — the session, written as a `.graph` container.
 //!
 //! CT-0 (tru's compiled-transformers spec) begins with one sentence:
 //! *compile: G → M, where G is a cybergraph snapshot in .graph format*. The
@@ -13,7 +13,7 @@
 
 use std::io::Write as _;
 
-use super::SharedCell;
+use super::SharedGraphSession;
 
 /// The .graph cyberlink record: 128 bytes, cyb-graph spec §cyberlinks.
 const RECORD_SIZE: usize = 128;
@@ -39,17 +39,17 @@ fn encode(
 }
 
 /// Write the snapshot. Returns `(path, signals, links)` on success.
-pub fn export(shared: &SharedCell) -> Result<(std::path::PathBuf, usize, usize), String> {
+pub fn export(shared: &SharedGraphSession) -> Result<(std::path::PathBuf, usize, usize), String> {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     let path = std::path::Path::new(&home).join("cyb").join("snapshot.graph");
 
     // Every chain, every signal, chain order — the snapshot is the whole
-    // cell, not one neuron's view of it.
+    // session, not one neuron's view of it.
     let mut records: Vec<u8> = Vec::new();
     let (mut n_signals, mut n_links) = (0usize, 0usize);
     {
-        let cell = shared.cell.lock().expect("shared cell poisoned");
-        for chain in cell.graph.chains.values() {
+        let session = shared.session.lock().expect("shared session poisoned");
+        for chain in session.graph().chains.values() {
             for sig in chain.entries.values() {
                 n_signals += 1;
                 for l in &sig.links {

@@ -5,7 +5,7 @@
 //! (not the Bevy main thread), so it must be Send.
 
 use std::io::Read;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 
 use nu_protocol::{PipelineData, Value};
 use nu_protocol::engine::{EngineState, Stack};
@@ -24,7 +24,7 @@ pub fn pipeline_to_chunks(
     data: PipelineData,
     engine_state: &mut EngineState,
     stack: &mut Stack,
-    tx: &Sender<StreamMsg>,
+    tx: &SyncSender<StreamMsg>,
 ) {
     match data {
         PipelineData::Empty => {}
@@ -48,7 +48,7 @@ pub fn value_to_chunks(
     v: Value,
     engine_state: &mut EngineState,
     stack: &mut Stack,
-    tx: &Sender<StreamMsg>,
+    tx: &SyncSender<StreamMsg>,
 ) {
     let chunk = match v {
         Value::String  { val, .. }  => Chunk::text(&val),
@@ -72,7 +72,7 @@ pub fn value_to_chunks(
 /// Bytes from an external command — stream as `(~, t)` text chunks.
 pub fn byte_stream_to_chunks(
     stream: nu_protocol::ByteStream,
-    tx: &Sender<StreamMsg>,
+    tx: &SyncSender<StreamMsg>,
 ) {
     const BUF: usize = 4096;
     let Some(mut reader) = stream.reader() else { return };

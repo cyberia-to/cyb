@@ -25,7 +25,7 @@ use std::time::Instant;
 use bevy::prelude::*;
 use bevy::state::state::StateTransitionEvent;
 
-use super::{content, identity::Identity, ComInbox, ComSay, SharedCell, WorldState};
+use super::{content, identity::Identity, ComInbox, ComSay, SharedGraphSession, WorldState};
 
 pub struct AttentionPlugin;
 
@@ -123,8 +123,8 @@ pub fn world_name(w: WorldState) -> &'static str {
 fn observe_transitions(
     mut transitions: MessageReader<StateTransitionEvent<WorldState>>,
     mut dwell: ResMut<Dwell>,
-    shared: Res<SharedCell>,
-    who: Res<Identity>,
+    shared: Res<SharedGraphSession>,
+    who: Option<Res<Identity>>,
     mut inbox: ResMut<ComInbox>,
 ) {
     for t in transitions.read() {
@@ -139,18 +139,15 @@ fn observe_transitions(
         dwell.world = entered;
         dwell.since = Instant::now();
 
+        let Some(who) = who.as_deref() else { continue; };
         let from = world_name(exited);
         let to = world_name(entered);
-        content::remember(from);
-        content::remember(to);
-
-        let cast = {
-            let mut cell = shared.cell.lock().expect("shared cell poisoned");
-            cell.cast_weighted(
+        let cast = content::cast(&shared, &who, [from, to], |session| {
+            session.cast_weighted(
                 who.neuron,
                 [(content::particle_of(from), content::particle_of(to), secs)],
             )
-        };
+        });
         match cast {
             Ok(_) => {
                 shared.bump();

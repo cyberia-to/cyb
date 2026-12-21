@@ -6,6 +6,14 @@ crystal-domain: cyber
 
 # cyb routing
 
+The current typed subject/prog/network/particle routes are defined by
+[neuron navigation](../../neuron/specs/navigation.md). The broader world/address
+inventory below is a presentation design; entries require their corresponding
+body adapter. Resolving a route displays data and never grants authority, creates
+a key, attaches a neuron or starts a task. In particular an optional command in
+an address is displayed intent until explicitly submitted under current policy.
+The retired `cell://landing` path is a compatibility route to the robot view.
+
 one address space across all worlds. uri as the navigation primitive. the address bar is the universal interface.
 
 ---
@@ -14,7 +22,7 @@ one address space across all worlds. uri as the navigation primitive. the addres
 
 cyb is heterogeneous — text streams, 3d spatial graphs, terminal sessions, media playback, external web. these run in different rendering models ([[rendering]]) but the [[neuron]] should navigate across them with one consistent mental model. that model is the uri.
 
-browsers normalized urls for http content. cyb normalizes them for content-addressed, multi-world computing. typing `cyb://graph/ai/safety` in the address bar dispatches the graph world focused on a specific location. typing `cyb://particle/bafyrei...` dispatches the particle viewer. typing `cyb://app/oracle` launches the oracle cell. one input, one mental model, every destination.
+browsers normalized urls for http content. cyb normalizes them for content-addressed, multi-world computing. typing `cyb://graph/ai/safety` in the address bar dispatches the graph world focused on a specific location. typing `cyb://particle/bafyrei...` dispatches the particle viewer. typing `cyb://app/oracle` opens the oracle application view. one input, one mental model, every destination.
 
 ---
 
@@ -108,7 +116,7 @@ three concerns, three clean ownerships
 | world dispatch | bevy | `NextState<World>::set(...)` based on uri scheme world component |
 | within-world routing | the active world | uses the path component to focus / select / launch |
 
-each world implements its own path semantics. mir parses `/ai/safety/alignment` as a knowledge graph path. sugarloaf with `app/oracle` parses `oracle` as the cell name to launch. wry with `web/https://...` treats the rest as the external url. world-specific routing is opaque to bevy and the address bar — they only need to dispatch.
+each world implements its own path semantics. mir parses `/ai/safety/alignment` as a knowledge graph path. sugarloaf with `app/oracle` parses `oracle` as the application view name to resolve. wry with `web/https://...` treats the rest as the external url. world-specific routing is opaque to bevy and the address bar — they only need to dispatch.
 
 ---
 

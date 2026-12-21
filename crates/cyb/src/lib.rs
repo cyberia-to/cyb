@@ -14,7 +14,7 @@
 //! `hemera`, `zheng`, `nebu`). Does **not** depend on bevy, wgpu, or
 //! any rendering layer — those plug in above this crate.
 
-pub mod cell;
+pub mod graph_session;
 pub mod chroma;
 pub mod intent;
 pub mod money;
@@ -23,7 +23,7 @@ pub mod sense;
 pub mod signal;
 pub mod wire;
 
-pub use cell::Cell;
+pub use graph_session::GraphSession;
 pub use chroma::{chroma_particle, ChromaId, GridPos};
 pub use intent::{
     intent_particle, HINT, IDENTITY, LOCATE, MAP, NOTIFY, OUTPUT, RECORD, RESOURCE, SUBMIT,

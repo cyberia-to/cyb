@@ -32,3 +32,7 @@ naga = { path = "../evy/forks/naga" }
 aruminium = { path = "../honeycrisp/aruminium" }
 acpu      = { path = "../honeycrisp/acpu" }
 unimem    = { path = "../honeycrisp/unimem" }
+
+# Local model revision checks remain usable in the development host.
+[profile.dev.package.sha2]
+opt-level = 3

@@ -415,24 +415,22 @@ fn handle_model_press(
     mut interactions: Query<(&Interaction, &ModelRow), Changed<Interaction>>,
     mut status: ResMut<MindStatus>,
     mut notice: ResMut<super::Notice>,
-    soma: NonSend<soma_kernel::Soma>,
 ) {
     for (interaction, row) in &mut interactions {
         if *interaction != Interaction::Pressed {
             continue;
         }
         {
-            // The choice outlives the session; the swap reaches the mind's
-            // queue now and the weights load on the next question.
+            // Future questions capture this choice. Already admitted tasks keep
+            // their pinned revision until an explicit task control changes it.
             let path = row.0.clone();
-            if let Some(dir) = soma_kernel::chosen_model_file().parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(
-                soma_kernel::chosen_model_file(),
-                path.to_string_lossy().as_bytes(),
-            );
-            soma.use_model(&path);
+            let saved = (|| -> std::io::Result<()> {
+                let file=soma_kernel::chosen_model_file();
+                if let Some(dir)=file.parent(){std::fs::create_dir_all(dir)?;}
+                let text=path.to_str().ok_or_else(||std::io::Error::other("model path is not UTF-8"))?;
+                std::fs::write(file,text.as_bytes())
+            })();
+            if let Err(e)=saved {notice.show(format!("model choice was not saved: {e}"));continue;}
             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             if est_tok_per_s(size) < 4.0 {
                 notice.show(format!(

@@ -9,6 +9,10 @@ crystal-domain: cyb
 
 the robot is one organism with **21 parts in six layers**. every surface — the app's worlds, the docs, [cyb.ai](https://cyb.ai), the crates — names things by this page. a page that cannot be traced to a part is either legacy or component matter.
 
+[Architecture](specs/architecture.md) defines how the robot, its attached neurons
+and its progs compose. [Specifications](specs/README.md) hold the shared contracts;
+reusable components do not add organs to this list.
+
 ## I · identity — who
 
 | part | is | today |
@@ -47,7 +51,7 @@ the robot is one organism with **21 parts in six layers**. every surface — the
 
 | part | is | today |
 |---|---|---|
-| **[[cyb/parts/log|log]]** | the history of every interaction | live in substance: the durable tape `~/cyb/graph.log` *is* the log |
+| **[[cyb/parts/log|log]]** | the history of every interaction | history lives in cybergraph/BBG; Log renders it, including retained legacy tape provenance |
 | **[[cyb/parts/now|now]]** | the context — the particle the robot stands on, and the hinge of everything: what [[cyb/parts/com|com]] acts on by default, what [[cyb/parts/soma|soma]] packs into the model's window, where casts attach, where [[cyb/parts/brain|brain]] and [[cyb/parts/memory|memory]] stand, the center [[cyb/parts/time|time]] pivots on | partial — the app tracks a current particle; the organ with its many functions is to build |
 | **[[cyb/parts/plan|plan]]** | the schedule: standing orders, deferred intents | seed exists (mining standing order); generalizes |
 | **[[cyb/parts/time|time]]** | one screen: log ← **now** → plan, the present in the middle | to build; the flagship view |
@@ -57,12 +61,12 @@ the robot is one organism with **21 parts in six layers**. every surface — the
 | part | is | today |
 |---|---|---|
 | **[[cyb/parts/body|body]]** | the physical body: silicon, sensors, energy, mining — telemetry and resources of the machine the robot lives on | live (default world: telemetry, erga child, PUSSY/day) |
-| **[[cyb/parts/cells|cell]]** | an organ-extension: a live-loaded program that grows the robot a new ability | live (rune cell runtime). ⚠ distinct from the protocol's [[cell]] (a 4D particle group) — the robot grows *cells as organs* |
+| **[[cyb/parts/prog|prog]]** | an organ-extension: a loaded program that grows the robot a new ability, executed by an attached neuron | durable Rune progs and Soma tasks share neuron execution; prog/task IDs are data, with no second signer |
 | **[[cyb/parts/radio|radio]]** | the physical layer of communication with external networks; [[sense]] speaks over radio | live — the cyber-radio transport; the wire obeys the graph: follow/antenna/socket are cyberlinks |
 
 ## deliberately absent
 
-**core.** we looked for a hidden lower layer and found none. the robot's immortality needs no extra organ — it is the backup: *name + soul + vault seed + log*. carry those four to any machine and the robot resurrects. the `cyb-core` crate keeps its name as code, not as anatomy.
+**core.** we looked for a hidden lower layer and found none. the robot's recoverability needs no extra organ: retain *name + soul + vault material + graph history and required content*. The graph backup includes bindings, private ciphertext, progs, continuations, claims and unresolved operations; a Log screenshot or seed alone cannot reconstruct missing history. Restore verifies the retained profile and obtains current grants before execution. the `cyb-core` crate keeps its name as code, not as anatomy.
 
 ## banned words
 

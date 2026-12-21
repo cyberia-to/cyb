@@ -25,7 +25,7 @@ pub enum WorldState {
     Graph,
     /// The commander's own world: nushell, rune, the prompt.
     Com,
-    /// The robot: live-loaded prysm cells (its landing and other pages).
+    /// The robot: Prysm views for its landing and other pages.
     Robot,
     /// Money: balance, send, events, sense (MoneyWallet).
     Sigma,
@@ -41,7 +41,13 @@ pub enum WorldState {
 
 /// Shell command forwarded from the commander bar to nushell.
 #[derive(Resource, Default)]
-pub struct PendingShellCmd(pub Option<String>);
+pub struct PendingShellCmd(pub Option<SubmittedCommand>);
+/// Selection is captured when the commander accepts input. `None` is preserved;
+/// later selection cannot silently authorize previously submitted work.
+pub struct SubmittedCommand {
+    pub line: String,
+    pub identity: Option<identity::Identity>,
+}
 
 /// Who said a line that lands in com's scrollback.
 ///
@@ -62,6 +68,8 @@ pub enum Speaker {
 pub enum ComSay {
     /// A whole line, attributed.
     Line(Speaker, String),
+    /// A queued line retains its admitting subject through later UI selection changes.
+    LineAt(Speaker, String, identity::Identity),
     /// A quiet fact about the session — a transition, a system aside.
     /// Rendered dim, full-width, unattributed.
     Note(String),
@@ -72,6 +80,7 @@ pub enum ComSay {
     /// The reply is complete. The final text replaces whatever streamed in,
     /// because the stream is raw generation and the final form is cleaned.
     StreamEnd(String),
+    StreamEndAt(String, identity::Identity),
 }
 
 /// Lines waiting to be written into com's scrollback from another world.
@@ -82,6 +91,12 @@ pub enum ComSay {
 pub struct ComInbox(pub Vec<ComSay>);
 
 impl ComInbox {
+    pub fn say_as(&mut self, who: Speaker, line: impl Into<String>, identity: identity::Identity) {
+        self.0.push(ComSay::LineAt(who, line.into(), identity));
+    }
+    pub fn finish_stream_as(&mut self, text: impl Into<String>, identity: identity::Identity) {
+        self.0.push(ComSay::StreamEndAt(text.into(), identity));
+    }
     pub fn say(&mut self, who: Speaker, line: impl Into<String>) {
         self.0.push(ComSay::Line(who, line.into()));
     }
@@ -132,24 +147,27 @@ impl Notice {
 /// once and shared by every world that reads or writes it.
 ///
 /// sigma casts money signals into it, soma links questions to answers, brain
-/// renders it. Give each of those its own `Cell::open` and each holds its own
+/// renders it. Give each of those its own `GraphSession::open` and each holds its own
 /// in-memory replay of the same log: appends still interleave safely, but no
 /// copy sees another's writes until restart, and "the graph" quietly becomes
-/// three graphs. One cell, one lock, one truth.
+/// three graphs. One session, one lock, one truth.
 #[derive(Resource, Clone)]
-pub struct SharedCell {
-    pub cell: std::sync::Arc<std::sync::Mutex<cyb_core::Cell>>,
+pub struct SharedGraphSession {
+    pub session: std::sync::Arc<std::sync::Mutex<cyb_core::GraphSession>>,
     /// Bumped on every write; cheap for readers to watch instead of diffing.
     pub version: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
-impl SharedCell {
+impl SharedGraphSession {
     fn open_default() -> Self {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
         let path = std::path::Path::new(&home).join("cyb").join("graph.log");
-        let cell = cyb_core::Cell::open(&path).unwrap_or_else(|_| cyb_core::Cell::ephemeral());
+        let session = cyb_core::GraphSession::open(&path)
+            .unwrap_or_else(|e| panic!("cannot open durable graph {}: {e}", path.display()));
+        session.import_texts(&std::path::Path::new(&home).join("cyb/particles.jsonl"))
+            .unwrap_or_else(|e| panic!("cannot import durable text archive: {e}"));
         Self {
-            cell: std::sync::Arc::new(std::sync::Mutex::new(cell)),
+            session: std::sync::Arc::new(std::sync::Mutex::new(session)),
             version: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -203,12 +221,13 @@ impl Plugin for WorldsPlugin {
             .init_resource::<PendingShellCmd>()
             .init_resource::<ComInbox>()
             .init_resource::<Notice>()
-            .insert_resource(identity::load_or_mint())
-            .insert_resource(SharedCell::open_default())
+            .insert_resource(SharedGraphSession::open_default())
             // Visibility, not Display::None: None drops layout, so the next
             // show spends a frame at size zero — the remaining flash on
             // Android. Hidden keeps the last layout and just skips draw.
             .add_systems(Update, hide_foreign_worlds);
+        let shared = app.world().resource::<SharedGraphSession>().clone();
+        identity::install(app, &shared).unwrap_or_else(|e| panic!("cannot open robot registry: {e}"));
     }
 }
 

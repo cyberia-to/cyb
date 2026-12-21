@@ -595,14 +595,12 @@ struct IdentityLabel;
 /// The top-right corner says who this cyb is — the short form of the
 /// owner's address, from the mnemonic, not a hardcoded word.
 fn show_identity(
-    who: Res<crate::worlds::identity::Identity>,
+    who: Option<Res<crate::worlds::identity::Identity>>,
     mut q: Query<&mut Text, With<IdentityLabel>>,
 ) {
-    if !who.is_changed() {
-        return;
-    }
+    let label = who.as_ref().map(|who| who.short()).unwrap_or_else(|| "neuron".into());
     for mut t in &mut q {
-        **t = who.short();
+        if **t != label { **t = label.clone(); }
     }
 }
 
@@ -1086,6 +1084,10 @@ pub fn handle_chrome_input(world: &mut World) {
     if let Some(cmd) = pending_cmd {
         world.resource_mut::<ChromeState>().just_submitted = true;
 
+        if cmd.starts_with("cyb://") || cmd.starts_with("cell://") {
+            if let Err(e)=navigate_uri(world,&cmd) {world.resource_mut::<crate::worlds::Notice>().show(format!("navigation: {e}"));}
+            return;
+        }
         let target = match cmd.as_str() {
             // The machine itself — the main page.
             "body" | "machine" => Some(WorldState::Body),
@@ -1104,6 +1106,7 @@ pub fn handle_chrome_input(world: &mut World) {
             _ => None,
         };
         if let Some(t) = target {
+            world.insert_resource(prysm::navigation::ActiveDestination(None));
             world.resource_mut::<NextState<WorldState>>().set(t);
         } else if !cmd.is_empty() {
             // Anything that is not a world name is a shell line: com runs it
@@ -1111,9 +1114,66 @@ pub fn handle_chrome_input(world: &mut World) {
             world
                 .resource_mut::<NextState<WorldState>>()
                 .set(WorldState::Com);
+            let identity = world.get_resource::<crate::worlds::identity::Identity>().cloned();
             if let Some(mut p) = world.get_resource_mut::<crate::worlds::PendingShellCmd>() {
-                p.0 = Some(cmd);
+                p.0 = Some(crate::worlds::SubmittedCommand { line: cmd, identity });
             }
         }
+    }
+}
+
+/// A URI opens inspection. It never changes the robot's selected attachment.
+fn navigate_uri(world: &mut World, text:&str) -> Result<(),String> {
+    use prysm::navigation::{self,Destination};
+    let route=navigation::parse_uri(text).map_err(|e|e.to_string())?;
+    let target=match &route.destination {
+        Destination::View(name)=>match name.as_str() {
+            "body"=>WorldState::Body,"brain"=>WorldState::Graph,"log"=>WorldState::Com,
+            "robot"=>WorldState::Robot,"sigma"=>WorldState::Sigma,"models"=>WorldState::Models,
+            "vault"=>WorldState::Vault,"memory"=>WorldState::Memory,"oracle"=>WorldState::Oracle,
+            _=>return Err(format!("view {name} is not installed")),
+        },
+        Destination::Neuron(_)|Destination::Prog{..}=>WorldState::Sigma,
+        Destination::Particle(hash)=> {
+            let shared=world.resource::<crate::worlds::SharedGraphSession>().clone();
+            let known=shared.session.lock().map_err(|_|"graph session poisoned")?.text_archive()
+                .load().map_err(|e|e.to_string())?.contains_key(hash);
+            if !known {return Err("particle content is not available locally".into());}
+            crate::worlds::viewer::open_in(world,*hash);
+            WorldState::Graph
+        },
+    };
+    world.insert_resource(navigation::ActiveDestination(Some(route)));
+    world.resource_mut::<NextState<WorldState>>().set(target);
+    Ok(())
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+    #[test]
+    fn typed_inspection_and_legacy_page_routes_never_create_or_select_subjects() {
+        use crate::worlds::{SharedGraphSession,identity::RobotRegistry};
+        use cyb_core::{GraphSession,robot::{Registry,host,remote}};
+        use prysm::navigation::{ActiveDestination,Destination,Route,SubjectRef,NetworkRef};
+        let session=GraphSession::ephemeral();
+        session.text_archive().remember([1;32],"standalone content",None).unwrap();
+        let hash=host::text_id(b"standalone content");
+        let registry=Registry::from_database(session.database()).unwrap();
+        let mut world=World::new();
+        world.insert_resource(SharedGraphSession{session:std::sync::Arc::new(std::sync::Mutex::new(session)),version:std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0))});
+        world.insert_resource(RobotRegistry(registry.clone()));
+        world.insert_resource(NextState::<WorldState>::default());
+        navigate_uri(&mut world,"cell://landing").unwrap();
+        assert_eq!(world.resource::<ActiveDestination>().0,Some(Route::view("robot").unwrap()));
+        let route=Route{destination:Destination::Prog{subject:SubjectRef::Native([2;32]),prog:[3;32]},network:Some(NetworkRef::Native([4;32]))};
+        navigate_uri(&mut world,&route.uri().unwrap()).unwrap();
+        assert_eq!(world.resource::<ActiveDestination>().0,Some(route.clone()));
+        assert!(navigate_uri(&mut world,"cell://unmapped-origin").is_err());
+        assert_eq!(world.resource::<ActiveDestination>().0,Some(route));
+        navigate_uri(&mut world,&format!("cyb://particle/{}",remote::hex(&hash))).unwrap();
+        assert!(registry.robot().unwrap().attachments.is_empty());
+        assert!(registry.robot().unwrap().selected.is_none());
+        assert!(world.resource::<SharedGraphSession>().session.lock().unwrap().is_empty());
     }
 }

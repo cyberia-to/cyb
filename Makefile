@@ -57,7 +57,7 @@ clean:
 
 # Build Leptos WASM apps
 apps:
-	cd apps && RUSTC=$(RUSTUP_RUSTC) trunk build --release
+	cd apps && NO_COLOR=true RUSTC=$(RUSTUP_RUSTC) trunk build --release
 
 # Build macOS .dmg
 dmg: release apps
@@ -73,14 +73,16 @@ dmg: release apps
 	/usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string cyb" target/release/cyb.app/Contents/Info.plist
 	/usr/libexec/PlistBuddy -c "Add :CFBundleExecutable string cyb" target/release/cyb.app/Contents/Info.plist
 	/usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string ai.cyb.app" target/release/cyb.app/Contents/Info.plist
-	/usr/libexec/PlistBuddy -c "Add :CFBundleVersion string 0.1.0" target/release/cyb.app/Contents/Info.plist
-	/usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string 0.1.0" target/release/cyb.app/Contents/Info.plist
+	/usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $(CYB_VER)" target/release/cyb.app/Contents/Info.plist
+	/usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $(CYB_VER)" target/release/cyb.app/Contents/Info.plist
 	/usr/libexec/PlistBuddy -c "Add :CFBundlePackageType string APPL" target/release/cyb.app/Contents/Info.plist
 	/usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 13.0" target/release/cyb.app/Contents/Info.plist
 	/usr/libexec/PlistBuddy -c "Add :NSHighResolutionCapable bool true" target/release/cyb.app/Contents/Info.plist
 	/usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string icon" target/release/cyb.app/Contents/Info.plist
 	rm -f target/release/cyb.dmg
-	hdiutil create -volname "cyb" -srcfolder target/release/cyb.app -ov -format UDZO target/release/cyb.dmg
+	@cyb_dmg_mib=$$(du -sk target/release/cyb.app | awk '{print int(($$1+1023)/1024)+64}'); \
+	hdiutil create -size "$${cyb_dmg_mib}m" -fs HFS+ -volname "cyb" \
+		-srcfolder target/release/cyb.app -ov -format UDZO target/release/cyb.dmg
 
 # ── Android ──────────────────────────────────────────────────
 ANDROID_HOME ?= $(HOME)/Library/Android/sdk

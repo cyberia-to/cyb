@@ -46,6 +46,8 @@ struct BodyView {
     nets: Vec<networks::NetState>,
     relayed: u64,
     relay_pending: u64,
+    relay_error: String,
+    sync_error: String,
     absorbed: u64,
 }
 
@@ -64,13 +66,15 @@ impl Plugin for BodyWorldPlugin {
     fn build(&self, app: &mut App) {
         let nets = networks::NetHub::start();
         app.insert_resource(BodyLinkHub(nets.clone()));
-        // The relay tails the one shared cell — WorldsPlugin opened it
+        // The relay reads the signed registry; graph sync uses the shared session.
+        // WorldsPlugin opened both
         // before this plugin was added.
-        let shared = app.world().resource::<super::SharedCell>().clone();
+        let shared = app.world().resource::<super::SharedGraphSession>().clone();
+        let registry = app.world().resource::<super::identity::RobotRegistry>().0.clone();
         app.insert_resource(BodyLink {
             telemetry: telemetry::Telemetry::start(),
             prover: prover::Prover::start(),
-            relay: relay::Relay::start(shared.clone(), nets.clone()),
+            relay: relay::Relay::start(registry, nets.clone()),
             chainsync: chainsync::ChainSync::start(shared, nets.clone()),
             nets,
         })
@@ -103,24 +107,24 @@ fn proving_wanted_file() -> std::path::PathBuf {
 
 fn resume_proving(
     link: Res<BodyLink>,
-    shared: Res<super::SharedCell>,
+    shared: Res<super::SharedGraphSession>,
     mut meter: ResMut<ProofMeter>,
-    who: Res<super::identity::Identity>,
+    who: Option<Res<super::identity::Identity>>,
     mut inbox: ResMut<super::ComInbox>,
 ) {
     let wanted = std::fs::read_to_string(proving_wanted_file())
         .map(|s| s.trim() == "on")
         .unwrap_or(false);
     if wanted && !link.prover.is_running() {
-        let axons = shared.cell.lock().expect("shared cell poisoned").axons();
+        let axons = shared.session.lock().expect("shared session poisoned").axons();
         link.prover.prove(axons, link.nets.clone());
-        cast_prove_start(&mut meter, &link, &shared, &who, &mut inbox);
+        cast_prove_start(&mut meter, &link, &shared, who.as_deref(), &mut inbox);
     }
 }
 
 /// Every two minutes of proving, the new tickets become one weighted
 /// link — `zheng -> pussy`, weight = tickets since the last checkpoint —
-/// cast into the local cell like any other signal. The relay carries it,
+/// cast into the local session like any other signal. The relay carries it,
 /// one signal one block: a body that only proves still moves the chain,
 /// and the proven work is metered ON the chain instead of only in a file.
 ///
@@ -148,18 +152,16 @@ impl ProofMeter {
 fn cast_prove_start(
     meter: &mut ProofMeter,
     link: &BodyLink,
-    shared: &super::SharedCell,
-    who: &super::identity::Identity,
+    shared: &super::SharedGraphSession,
+    who: Option<&super::identity::Identity>,
     inbox: &mut super::ComInbox,
 ) {
     meter.wait = 0.0;
     meter.last_count = link.prover.stat.lock().map(|s| s.lifetime).unwrap_or(0);
     meter.armed = true;
-    super::content::remember("zheng");
-    super::content::remember("pussy");
-    let cast = {
-        let mut cell = shared.cell.lock().expect("shared cell poisoned");
-        cell.cast_weighted(
+    let Some(who) = who.as_deref() else { return; };
+    let cast = super::content::cast(&shared, &who, ["zheng", "pussy"], |session| {
+        session.cast_weighted(
             who.neuron,
             [(
                 super::content::particle_of("zheng"),
@@ -167,12 +169,10 @@ fn cast_prove_start(
                 1,
             )],
         )
-    };
-    if cast.is_ok() {
-        shared.bump();
-        inbox.0.push(super::ComSay::Note(
-            "proving began - cast to the chain".into(),
-        ));
+    });
+    match cast {
+        Ok(_) => inbox.0.push(super::ComSay::Note("proving began - cast to the graph".into())),
+        Err(e) => inbox.0.push(super::ComSay::Note(format!("proving started; publication failed: {e}"))),
     }
 }
 
@@ -180,8 +180,8 @@ fn proof_checkpoint(
     time: Res<Time>,
     mut meter: ResMut<ProofMeter>,
     link: Res<BodyLink>,
-    shared: Res<super::SharedCell>,
-    who: Res<super::identity::Identity>,
+    shared: Res<super::SharedGraphSession>,
+    who: Option<Res<super::identity::Identity>>,
     mut inbox: ResMut<super::ComInbox>,
 ) {
     if !meter.armed || !link.prover.is_running() {
@@ -197,12 +197,9 @@ fn proof_checkpoint(
     if delta == 0 {
         return;
     }
-    meter.last_count = lifetime;
-    super::content::remember("zheng");
-    super::content::remember("pussy");
-    let cast = {
-        let mut cell = shared.cell.lock().expect("shared cell poisoned");
-        cell.cast_weighted(
+    let Some(who) = who.as_deref() else { return; };
+    let cast = super::content::cast(&shared, &who, ["zheng", "pussy"], |session| {
+        session.cast_weighted(
             who.neuron,
             [(
                 super::content::particle_of("zheng"),
@@ -210,10 +207,10 @@ fn proof_checkpoint(
                 delta,
             )],
         )
-    };
+    });
     match cast {
         Ok(_) => {
-            shared.bump();
+            meter.last_count = lifetime;
             inbox.0.push(super::ComSay::Note(format!(
                 "proof checkpoint: {delta} tickets -> chain"
             )));
@@ -251,6 +248,8 @@ fn tick_view(
     }
     view.nets = link.nets.snapshot();
     view.relayed = link.relay.sent.load(std::sync::atomic::Ordering::Relaxed);
+    view.relay_error = link.relay.error.lock().map(|s|s.clone()).unwrap_or("relay status unavailable".into());
+    view.sync_error = link.chainsync.error.lock().map(|s|s.clone()).unwrap_or("sync status unavailable".into());
     view.relay_pending = link
         .relay
         .pending
@@ -667,12 +666,15 @@ fn build_page(mut commands: Commands, view: Res<BodyView>, _link: Res<BodyLink>)
             &mut commands,
             page,
             format!(
-                "relayed {} out, absorbed {} in this session{stuck}   -   net add <name> <url> | net set | net rm",
+                "delivered {} actions, observed {} signals this session{stuck}   -   net add | net probe | net pin | net rm",
                 view.relayed, view.absorbed
             ),
             theme::CAPTION,
             theme::TEXT_DIM,
         );
+        for error in [&view.relay_error,&view.sync_error].into_iter().filter(|s|!s.is_empty()) {
+            text(&mut commands,page,error.clone(),theme::CAPTION,theme::TEXT_DIM);
+        }
     }
 
     // ── work: every way this body earns ─────────────────────────────────
@@ -895,10 +897,10 @@ fn build_prover_card(commands: &mut Commands, page: Entity, view: &BodyView) -> 
 fn handle_prove_press(
     interactions: Query<&Interaction, (Changed<Interaction>, With<ProveButton>)>,
     link: Res<BodyLink>,
-    shared: Res<super::SharedCell>,
+    shared: Res<super::SharedGraphSession>,
     mut notice: ResMut<super::Notice>,
     mut meter: ResMut<ProofMeter>,
-    who: Res<super::identity::Identity>,
+    who: Option<Res<super::identity::Identity>>,
     mut inbox: ResMut<super::ComInbox>,
 ) {
     for i in &interactions {
@@ -911,10 +913,10 @@ fn handle_prove_press(
             let _ = std::fs::write(proving_wanted_file(), "off");
             notice.show("prover stopped - the count is kept");
         } else {
-            let axons = shared.cell.lock().expect("shared cell poisoned").axons();
+            let axons = shared.session.lock().expect("shared session poisoned").axons();
             link.prover.prove(axons, link.nets.clone());
             let _ = std::fs::write(proving_wanted_file(), "on");
-            cast_prove_start(&mut meter, &link, &shared, &who, &mut inbox);
+            cast_prove_start(&mut meter, &link, &shared, who.as_deref(), &mut inbox);
             notice.show("proving - the chain hears about it in seconds");
         }
     }

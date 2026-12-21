@@ -27,7 +27,7 @@ use anyhow::{Context, Result};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr};
 use tokio::sync::{broadcast, mpsc};
 
-use crate::cell::Cell;
+use crate::graph_session::GraphSession;
 use cybergraph::{NeuronId, Particle};
 
 /// The sync protocol's name on the wire.
@@ -88,8 +88,8 @@ fn unpack_sock(p: &Particle) -> Option<std::net::SocketAddr> {
 }
 
 /// Every `to` that `neuron` has cast from `from`, in chain order.
-fn links_from(cell: &Cell, neuron: &NeuronId, from: &Particle) -> Vec<Particle> {
-    let Some(chain) = cell.graph.chains.get(neuron) else { return Vec::new() };
+fn links_from(cell: &GraphSession, neuron: &NeuronId, from: &Particle) -> Vec<Particle> {
+    let Some(chain) = cell.graph().chains.get(neuron) else { return Vec::new() };
     let mut out = Vec::new();
     for sig in chain.entries.values() {
         for l in &sig.links {
@@ -102,13 +102,13 @@ fn links_from(cell: &Cell, neuron: &NeuronId, from: &Particle) -> Vec<Particle> 
 }
 
 /// Whom `me` follows, per the FOLLOW links on my own chain.
-fn follows(cell: &Cell, me: &NeuronId) -> HashSet<NeuronId> {
+fn follows(cell: &GraphSession, me: &NeuronId) -> HashSet<NeuronId> {
     links_from(cell, me, &wkp("follow")).into_iter().collect()
 }
 
 /// A neuron's address, as its own chain last declared it: the latest
 /// ANTENNA link is the endpoint id, SOCKET links are where it listens.
-fn lookup(cell: &Cell, neuron: &NeuronId) -> Option<EndpointAddr> {
+fn lookup(cell: &GraphSession, neuron: &NeuronId) -> Option<EndpointAddr> {
     let id = *links_from(cell, neuron, &wkp("antenna")).last()?;
     let id = EndpointId::from_bytes(&id).ok()?;
     let addrs: Vec<TransportAddr> = links_from(cell, neuron, &wkp("socket"))
@@ -132,7 +132,7 @@ struct Peer {
 }
 
 struct Hub {
-    cell: Mutex<Cell>,
+    cell: Mutex<GraphSession>,
     me: NeuronId,
     peers: Mutex<Vec<Peer>>,
     /// Rings when my follows change, so every session re-hellos.
@@ -155,18 +155,23 @@ impl Hub {
     }
 
     /// Commit a batch of frames from a peer; forward what was genuinely new.
-    fn absorb_and_forward(&self, origin: &EndpointId, blob: &[u8]) -> usize {
+    fn absorb_and_forward(&self, origin: &EndpointId, blob: &[u8]) -> Result<usize> {
         let mut applied = 0;
-        for sig in foculus::decode_signals(blob) {
+        let events = foculus::frames::decode_events_strict(blob)?;
+        if events.iter().any(|e| !matches!(e, foculus::CyberFrame::Signal(_))) {
+            anyhow::bail!("expected signal batch");
+        }
+        for event in events {
+            let foculus::CyberFrame::Signal(sig) = event else { unreachable!() };
             let neuron = sig.neuron;
             let frame = foculus::encode_signal_frame(&sig);
-            let landed = self.cell.lock().unwrap().commit_public(sig).is_ok();
+            let landed = self.cell.lock().unwrap().receive_frame(&frame)?.is_some();
             if landed {
                 applied += 1;
                 self.fanout(Some(origin), &neuron, &frame);
             }
         }
-        applied
+        Ok(applied)
     }
 
     /// Cast links locally and push the frame to every peer that wants me.
@@ -303,7 +308,7 @@ async fn session(conn: iroh::endpoint::Connection, dialer: bool, hub: Arc<Hub>) 
                             write_blob(&mut send, FRAMES, &snap).await?;
                         }
                         _ => {
-                            let applied = hub.absorb_and_forward(&peer_id, &blob);
+                            let applied = hub.absorb_and_forward(&peer_id, &blob)?;
                             if applied > 0 {
                                 println!(
                                     "← +{applied} from {}, cell holds {}",
@@ -335,11 +340,11 @@ pub async fn up(cell_path: Option<&str>, bootstrap: Option<(String, Vec<String>)
     let cell = match cell_path {
         Some(p) => {
             println!("cell log: {p}");
-            Cell::open(p)?
+            GraphSession::open(p)?
         }
         None => {
             println!("ephemeral cell (pass a path to persist)");
-            Cell::ephemeral()
+            GraphSession::ephemeral()
         }
     };
 

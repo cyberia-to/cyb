@@ -1,154 +1,90 @@
-//! The local content store: particle → the bytes behind it.
-//!
-//! The cybergraph is the record, and it records *particles* — 32-byte
-//! content hashes — and the links between them. It does not carry content,
-//! and it must not: the graph gossips and converges, content is fetched by
-//! hash from whoever holds it. On the network that store is IPFS; on this
-//! machine it is `~/cyb/particles.jsonl`, append-only, one `{particle, text}`
-//! object per line. soma-kernel writes the same file in the same format —
-//! the store has two writers and one truth.
-//!
-//! Everything here is best-effort on the write side and total on the read
-//! side: failing to remember a text must never break the act that produced
-//! it, and any line the store does hold must come back intact.
-
+//! Text observations in the session's cybergraph. No ambient file writer.
+use super::SharedGraphSession;
 use std::collections::HashMap;
-use std::io::Write as _;
-use std::path::PathBuf;
 
-/// A particle is the canonical hash of its content — hemera, like everywhere
-/// else in cyber. The same text is the same particle on every machine.
 pub fn particle_of(text: &str) -> [u8; 32] {
-    let h = hemera::hash(text.as_bytes());
-    let b = h.as_bytes();
-    let mut out = [0u8; 32];
-    let n = b.len().min(32);
-    out[..n].copy_from_slice(&b[..n]);
-    out
+    *hemera::hash(text.as_bytes()).as_bytes()
 }
 
-/// The well-known particle com's own casts hang off: everything you typed,
-/// reachable from one root, exactly as soma's exchanges hang off soma's.
 pub fn com_anchor() -> [u8; 32] {
     particle_of("com")
 }
 
-fn store_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join("cyb").join("particles.jsonl")
-}
-
-/// Put `text` into the store under its own hash. Idempotent in effect —
-/// re-remembering appends a duplicate line, and the reader keeps the last.
-pub fn remember(text: &str) {
-    // The anchors name themselves the first time anything is remembered, so
-    // a graph view can always call the roots what they are.
-    static ANCHORS: std::sync::Once = std::sync::Once::new();
-    ANCHORS.call_once(|| {
-        append("com");
-    });
-    append(text);
-}
-
-fn append(text: &str) {
-    let path = store_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+/// Persist required text before publishing a signal. Each observation is durable;
+/// a failed later cast can leave unlinked content, never a successful dangling link.
+/// Request nonces identify observations, not subjects or signing keys.
+pub fn cast<'a, T>(
+    shared: &SharedGraphSession,
+    identity: &super::identity::Identity,
+    texts: impl IntoIterator<Item = &'a str>,
+    publish: impl FnOnce(
+        &mut super::identity::SelectedSession<'_>,
+    ) -> Result<T, cyb_core::graph_session::SessionError>,
+) -> Result<T, String> {
+    let mut session = shared
+        .session
+        .lock()
+        .map_err(|_| "graph session poisoned")?;
+    let archive = session.text_archive();
+    archive
+        .remember(particle_of("cyb/com-anchor-observation/1"), "com", None)
+        .map_err(|e| format!("content: {e}"))?;
+    for text in texts {
+        let mut request = [0; 32];
+        getrandom::getrandom(&mut request).map_err(|e| format!("observation nonce: {e}"))?;
+        let created = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs());
+        archive
+            .remember(request, text, created)
+            .map_err(|e| format!("content: {e}"))?;
+        shared.bump();
     }
-    let hex: String = particle_of(text)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let escaped = text
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n");
-    let created = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(
-            f,
-            "{{\"particle\":\"{hex}\",\"text\":\"{escaped}\",\"created\":{created}}}"
-        );
+    let result = publish(&mut super::identity::SelectedSession {
+        session: &mut session,
+        identity,
+    })
+    .map_err(|e| e.to_string());
+    if result.is_ok() {
+        shared.bump();
     }
+    result
 }
 
-/// One particle's record: the text and, where the line carries it, when it
-/// was (re-)remembered. `created` is `None` for lines soma-kernel wrote
-/// before this field existed, or ever writes without it — an unknown date
-/// stays unknown, never a fabricated one.
+#[derive(Clone)]
 pub struct ParticleMeta {
     pub text: String,
     pub created: Option<u64>,
 }
 
-/// Everything the store holds, with its metadata. The store keeps the last
-/// line for a given particle, so a re-remembered particle's `created` is
-/// its most recent remembering, not its first.
-pub fn load_with_meta() -> HashMap<[u8; 32], ParticleMeta> {
-    let mut map = HashMap::new();
-    let Ok(body) = std::fs::read_to_string(store_path()) else { return map };
-    for line in body.lines() {
-        let Some(hex) = json_field(line, "particle") else { continue };
-        let Some(text) = json_field(line, "text") else { continue };
-        if hex.len() != 64 {
-            continue;
-        }
-        let mut hash = [0u8; 32];
-        let ok = (0..32).all(|i| {
-            u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
-                .map(|b| hash[i] = b)
-                .is_ok()
-        });
-        if ok {
-            let created = json_u64_field(line, "created");
-            map.insert(hash, ParticleMeta { text, created });
-        }
-    }
-    map
+pub fn load_with_meta(
+    shared: &SharedGraphSession,
+) -> Result<HashMap<[u8; 32], ParticleMeta>, String> {
+    let session = shared
+        .session
+        .lock()
+        .map_err(|_| "graph session poisoned")?;
+    Ok(session
+        .text_archive()
+        .load()
+        .map_err(|e| format!("content: {e}"))?
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k,
+                ParticleMeta {
+                    text: v.text,
+                    created: v.created,
+                },
+            )
+        })
+        .collect())
 }
 
-/// Everything the store holds, particle → text.
-pub fn load() -> HashMap<[u8; 32], String> {
-    load_with_meta()
+pub fn load(shared: &SharedGraphSession) -> Result<HashMap<[u8; 32], String>, String> {
+    Ok(load_with_meta(shared)?
         .into_iter()
         .map(|(k, v)| (k, v.text))
-        .collect()
-}
-
-/// One unsigned-integer field out of a hand-written JSON line — the numeric
-/// counterpart to [`json_field`] (no quotes, no escapes).
-fn json_u64_field(line: &str, name: &str) -> Option<u64> {
-    let key = format!("\"{name}\":");
-    let start = line.find(&key)? + key.len();
-    let rest = &line[start..];
-    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-    if end == 0 {
-        return None;
-    }
-    rest[..end].parse().ok()
-}
-
-/// One string field out of a hand-written JSON line — the exact mirror of the
-/// writer above and of soma-kernel's. Escapes are undone here, so the map
-/// holds the text as it was said.
-pub fn json_field(line: &str, name: &str) -> Option<String> {
-    let key = format!("\"{name}\":\"");
-    let start = line.find(&key)? + key.len();
-    let mut out = String::new();
-    let mut chars = line[start..].chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next() {
-                Some('n') => out.push('\n'),
-                Some(other) => out.push(other),
-                None => return None,
-            },
-            '"' => return Some(out),
-            _ => out.push(c),
-        }
-    }
-    None
+        .collect())
 }

@@ -1,3 +1,4 @@
+// Robot landing view. The legacy cell://landing route resolves to robot.
 col(
   anno("// from cyb"),
   text("The Robot."),

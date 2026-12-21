@@ -18,7 +18,8 @@ use std::time::Instant;
 use bevy::prelude::*;
 use prysm::theme;
 
-use super::WorldState;
+use super::{WorldState,identity::Identity};
+use zeroize::{Zeroizing,Zeroize};
 use crate::shell::chrome::{CHROME_BOTTOM_H, CHROME_TOP_H, ContentRoot};
 
 pub struct VaultWorldPlugin;
@@ -26,17 +27,19 @@ pub struct VaultWorldPlugin;
 /// The unsealed vault while the world is open, plus clipboard bookkeeping.
 #[derive(Resource, Default)]
 struct VaultView {
-    key: Option<[u8; 32]>,
+    identity: Option<Identity>,
     entries: Vec<store::Entry>,
     /// Row index currently held open by its `show` chip.
     revealed: Option<usize>,
     /// What we put on the clipboard and when — so it can be taken back.
-    copied: Option<(String, Instant)>,
+    copied: Option<(Zeroizing<String>, Instant)>,
     error: Option<String>,
 }
 
 #[derive(Component)]
 struct VaultRoot;
+#[derive(Component)]
+struct VaultText;
 
 /// Tap the row: the secret (or the live code) goes to the clipboard.
 #[derive(Component)]
@@ -59,55 +62,20 @@ impl Plugin for VaultWorldPlugin {
     }
 }
 
-/// Entering the world derives the key and opens the file; the page is
-/// rebuilt from this snapshot.
-fn unseal(mut commands: Commands, mut view: ResMut<VaultView>) {
-    load_view(&mut view);
-    build_page(&mut commands, &view);
+/// The selected native attachment is the vault owner. No ambient robot key.
+fn unseal(mut commands: Commands, mut view: ResMut<VaultView>, who: Option<Res<Identity>>) {
+    load_view(&mut view,who.as_deref());
+    build_page(&mut commands,&view);
 }
-
-/// (Re)read the vault into the view. The FIRST entry is always the
-/// identity seed — the twelve words behind the pussy address and every
-/// testpussy it earned. It is read from `~/cyb/mnemonic`, never copied
-/// into vault.enc: one truth, one file, surfaced where secrets live.
-fn load_view(view: &mut VaultView) {
-    view.key = store::key();
-    view.error = None;
-    let mut entries = match view.key {
-        Some(k) => match store::load(&k) {
-            Ok(e) => e,
-            Err(e) => {
-                view.error = Some(e);
-                Vec::new()
-            }
-        },
-        None => {
-            view.error = Some("no identity aboard - the vault needs ~/cyb/mnemonic".into());
-            Vec::new()
-        }
-    };
-    if let Some(mnemonic) = identity_mnemonic() {
-        entries.insert(
-            0,
-            store::Entry {
-                name: "identity".into(),
-                kind: "seed".into(),
-                value: mnemonic,
-                created: 0,
-            },
-        );
+fn load_view(view:&mut VaultView, who:Option<&Identity>) {
+    view.entries.clear();view.revealed=None;view.identity=who.cloned();
+    match who.ok_or_else(||"select a controlled neuron to open its vault".to_owned()).and_then(|who|who.private_entries("view")) {
+        Ok(entries)=>{view.entries=entries;view.error=None;},
+        Err(error)=>view.error=Some(error),
     }
-    view.entries = entries;
-    view.revealed = None;
 }
-
-/// The twelve words, straight from the identity file.
-fn identity_mnemonic() -> Option<String> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    std::fs::read_to_string(std::path::Path::new(&home).join("cyb").join("mnemonic"))
-        .map(|s| s.trim().to_string())
-        .ok()
-        .filter(|s| !s.is_empty())
+fn same_capture(a:Option<&Identity>,b:Option<&Identity>)->bool {
+    match (a,b){(None,None)=>true,(Some(a),Some(b))=>a.attachment==b.attachment&&a.revision==b.revision&&a.network==b.network,_=>false}
 }
 
 /// Leaving drops the plaintext with the page. The copied-string tail stays
@@ -116,9 +84,11 @@ fn seal_page(
     mut commands: Commands,
     mut view: ResMut<VaultView>,
     roots: Query<Entity, With<VaultRoot>>,
+    mut texts: Query<&mut Text,With<VaultText>>,
 ) {
+    for mut text in &mut texts { text.0.zeroize(); }
     view.entries.clear();
-    view.key = None;
+    view.identity = None;
     view.revealed = None;
     for e in &roots {
         commands.entity(e).despawn();
@@ -127,34 +97,21 @@ fn seal_page(
 
 /// Repaint once a second — the otp codes and their countdowns are live.
 fn tick_page(
-    time: Res<Time>,
-    mut timer: Local<f32>,
-    mut reload: Local<f32>,
-    mut commands: Commands,
-    mut view: ResMut<VaultView>,
-    roots: Query<Entity, With<VaultRoot>>,
+    time: Res<Time>, mut timer: Local<f32>, mut reload: Local<f32>,
+    mut commands: Commands, mut view: ResMut<VaultView>,
+    roots: Query<Entity,With<VaultRoot>>, who: Option<Res<Identity>>,
+    mut texts: Query<&mut Text,With<VaultText>>,
 ) {
-    // Every couple of seconds, re-read the store: a `vault add`/`rm` typed
-    // while the page is open shows up without leaving the world.
     *reload += time.delta_secs();
-    if *reload >= 2.0 {
-        *reload = 0.0;
-        let before: Vec<String> = view.entries.iter().map(|e| e.name.clone()).collect();
-        let revealed = view.revealed;
-        let mut fresh = std::mem::take(&mut *view);
-        load_view(&mut fresh);
-        let after: Vec<String> = fresh.entries.iter().map(|e| e.name.clone()).collect();
-        fresh.revealed = if before == after { revealed } else { None };
-        fresh.copied = view.copied.take();
-        *view = fresh;
-        if before != after {
-            for e in &roots {
-                commands.entity(e).despawn();
-            }
-            build_page(&mut commands, &view);
-            *timer = 0.0;
-            return;
-        }
+    let changed=!same_capture(view.identity.as_ref(),who.as_deref());
+    if changed || *reload>=2.0 {
+        *reload=0.0;
+        let revealed=if changed{None}else{view.revealed.and_then(|i|view.entries.get(i).map(|e|e.name.clone()))};
+        load_view(&mut view,who.as_deref());
+        view.revealed=revealed.and_then(|name|view.entries.iter().position(|e|e.name==name));
+        for mut text in &mut texts {text.0.zeroize();}
+        for e in &roots {commands.entity(e).despawn();}
+        build_page(&mut commands,&view);*timer=0.0;return;
     }
     *timer += time.delta_secs();
     let has_otp = view.entries.iter().any(|e| e.kind == "otp");
@@ -166,6 +123,7 @@ fn tick_page(
         }
     }
     *timer = 0.0;
+    for mut text in &mut texts {text.0.zeroize();}
     for e in &roots {
         commands.entity(e).despawn();
     }
@@ -209,6 +167,7 @@ fn build_page(commands: &mut Commands, view: &VaultView) {
     let text = |commands: &mut Commands, parent: Entity, s: String, size: f32, color: Color| {
         commands.spawn((
             Text::new(s),
+            VaultText,
             TextFont {
                 font_size: size,
                 ..default()
@@ -390,32 +349,23 @@ fn mask(value: &str) -> String {
 /// Tap a row: its secret (or the code of the moment) goes to the clipboard
 /// with a 30-second fuse.
 fn handle_copy(
-    interactions: Query<(&Interaction, &CopyRow), Changed<Interaction>>,
-    mut view: ResMut<VaultView>,
-    mut notice: ResMut<super::Notice>,
+    interactions:Query<(&Interaction,&CopyRow),Changed<Interaction>>,
+    mut view:ResMut<VaultView>,mut notice:ResMut<super::Notice>,who:Option<Res<Identity>>,
 ) {
-    for (i, row) in &interactions {
-        if *i != Interaction::Pressed {
-            continue;
-        }
-        let Some(entry) = view.entries.get(row.0) else {
-            continue;
-        };
-        let payload = if entry.kind == "otp" {
-            match store::totp(&entry.value, store::now()) {
-                Some((code, _)) => code,
-                None => continue,
-            }
-        } else {
-            entry.value.clone()
-        };
-        match crate::shell::clipboard::write_clipboard(&payload) {
-            Ok(()) => {
-                notice.show(format!("{} copied - clears in 30s", entry.name));
-                view.copied = Some((payload, Instant::now()));
-            }
-            Err(e) => notice.show(format!("clipboard: {e}")),
-        }
+    for (i,row) in &interactions {
+        if *i!=Interaction::Pressed {continue;}
+        if !same_capture(view.identity.as_ref(),who.as_deref()) {view.entries.clear();view.revealed=None;continue;}
+        let Some(name)=view.entries.get(row.0).map(|e|e.name.clone()) else {continue};
+        let result=who.as_deref().ok_or("no selected vault owner".into()).and_then(|who|who.with_private_entries("copy",|entries| {
+            let entry=entries.iter().find(|e|e.name==name).ok_or("entry changed before copy")?;
+            let payload=if entry.kind=="otp" {store::totp(&entry.value,store::now()).ok_or("invalid OTP entry")?.0}else{entry.value.clone()};
+            let payload=Zeroizing::new(payload);
+            crate::shell::clipboard::write_clipboard(&payload).map_err(|e|format!("clipboard: {e}"))?;
+            // The timeout survives a later failure to persist the action receipt.
+            view.copied=Some((payload,Instant::now()));
+            Ok(())
+        }));
+        match result {Ok(())=>notice.show("copied - clears in 30s"),Err(e)=>{view.entries.clear();view.revealed=None;notice.show(e);}}
     }
 }
 
@@ -428,7 +378,8 @@ fn forget_clipboard(mut view: ResMut<VaultView>) {
     }
     let (secret, _) = view.copied.take().expect("checked above");
     if let Ok(current) = crate::shell::clipboard::read_clipboard() {
-        if current == secret {
+        let current=Zeroizing::new(current);
+        if *current == *secret {
             let _ = crate::shell::clipboard::write_clipboard("");
         }
     }
@@ -438,19 +389,29 @@ fn forget_clipboard(mut view: ResMut<VaultView>) {
 /// Pressed and Released fire in the same gesture, so the words vanished
 /// before anyone could read them.
 fn handle_reveal(
-    interactions: Query<(&Interaction, &RevealChip), Changed<Interaction>>,
-    mut view: ResMut<VaultView>,
+    interactions: Query<(&Interaction,&RevealChip),Changed<Interaction>>,
+    mut view:ResMut<VaultView>,who:Option<Res<Identity>>,mut notice:ResMut<super::Notice>,
 ) {
-    for (i, chip) in &interactions {
-        if *i != Interaction::Pressed {
-            continue;
+    for (i,chip) in &interactions {
+        if *i!=Interaction::Pressed {continue;}
+        if view.revealed==Some(chip.0) {view.revealed=None;continue;}
+        if !same_capture(view.identity.as_ref(),who.as_deref()) {view.entries.clear();view.revealed=None;continue;}
+        let Some(name)=view.entries.get(chip.0).map(|e|e.name.clone()) else {continue};
+        match who.as_deref().ok_or("no selected vault owner".into()).and_then(|who|who.private_entries("reveal")) {
+            Ok(entries)=>{view.revealed=entries.iter().position(|e|e.name==name);view.entries=entries;},
+            Err(e)=>{view.entries.clear();view.revealed=None;notice.show(e);}
         }
-        view.revealed = if view.revealed == Some(chip.0) {
-            None
-        } else {
-            Some(chip.0)
-        };
     }
+}
+/// Selection/revocation clears both owned entries and rendered text immediately.
+/// Clipboard expiry remains active independently of the view.
+pub(crate) fn invalidate(world:&mut World) {
+    if let Some(mut view)=world.get_resource_mut::<VaultView>() {view.entries.clear();view.revealed=None;view.identity=None;}
+    let mut texts=world.query_filtered::<&mut Text,With<VaultText>>();
+    for mut text in texts.iter_mut(world) {text.0.zeroize();}
+    let mut roots=world.query_filtered::<Entity,With<VaultRoot>>();
+    let entities:Vec<_>=roots.iter(world).collect();
+    for entity in entities {world.entity_mut(entity).despawn();}
 }
 
 // ── the commander verbs ─────────────────────────────────────────────────
@@ -458,7 +419,7 @@ fn handle_reveal(
 // Called from com BEFORE anything is echoed, remembered or cast. The
 // return value is what com may say out loud — never the secret.
 
-pub fn handle_command(rest: &str) -> String {
+pub fn handle_command(rest: &str, who: Option<&Identity>) -> String {
     let rest = rest.trim();
     if let Some(spec) = rest.strip_prefix("add ") {
         let mut it = spec.splitn(3, char::is_whitespace);
@@ -466,52 +427,27 @@ pub fn handle_command(rest: &str) -> String {
             return "vault add <name> <kind> <secret>   kinds: password key seed otp custom".into();
         };
         if !store::KINDS.contains(&kind) {
-            return format!("vault: unknown kind {kind} - use password key seed otp custom");
+            return "vault: unknown kind - use password key seed otp custom".into();
         }
-        if name == "identity" {
-            return "vault: identity is the built-in root entry - it lives in ~/cyb/mnemonic"
-                .into();
-        }
-        let Some(key) = store::key() else {
-            return "vault: no identity aboard (~/cyb/mnemonic missing)".into();
-        };
-        let mut entries = match store::load(&key) {
-            Ok(e) => e,
-            Err(e) => return format!("vault: {e}"),
-        };
-        let value = value.trim().to_string();
-        if entry_pos(&entries, name).is_some() {
-            return format!("vault: {name} already sealed - `vault rm {name}` first");
-        }
-        entries.push(store::Entry {
-            name: name.to_string(),
-            kind: kind.to_string(),
-            value,
-            created: store::now(),
+        if name == "identity" {return "vault: identity belongs to selected custody; choose another name".into();}
+        let Some(who)=who else {return "vault: select a controlled neuron".into()};
+        let result=who.with_private("add",|vault| {
+            let mut snapshot=vault.load()?;
+            if entry_pos(&snapshot.entries,name).is_some(){return Err("entry already exists".into());}
+            snapshot.entries.push(store::Entry{name:name.into(),kind:kind.into(),value:value.trim().into(),created:store::now()});
+            vault.save(cyb_core::robot::host::nonce()?,&snapshot)?;Ok(())
         });
-        match store::save(&key, &entries) {
-            Ok(()) => format!("vault: {name} ({kind}) sealed"),
-            Err(e) => format!("vault: {e}"),
-        }
-    } else if let Some(name) = rest.strip_prefix("rm ") {
-        let name = name.trim();
-        let Some(key) = store::key() else {
-            return "vault: no identity aboard".into();
-        };
-        let mut entries = match store::load(&key) {
-            Ok(e) => e,
-            Err(e) => return format!("vault: {e}"),
-        };
-        match entry_pos(&entries, name) {
-            Some(i) => {
-                entries.remove(i);
-                match store::save(&key, &entries) {
-                    Ok(()) => format!("vault: {name} gone"),
-                    Err(e) => format!("vault: {e}"),
-                }
-            }
-            None => format!("vault: no entry named {name}"),
-        }
+        match result {Ok(())=>"vault: entry sealed".into(),Err(e)=>format!("vault: {e}")}
+    } else if let Some(name)=rest.strip_prefix("rm ") {
+        let name=name.trim();let Some(who)=who else {return "vault: select a controlled neuron".into()};
+        if name=="identity" {return "vault: selected custody is managed by neuron commands".into();}
+        let result=who.with_private("remove",|vault| {
+            let mut snapshot=vault.load()?;
+            let i=entry_pos(&snapshot.entries,name).ok_or("entry does not exist")?;
+            snapshot.entries.remove(i);
+            vault.save(cyb_core::robot::host::nonce()?,&snapshot)?;Ok(())
+        });
+        match result{Ok(())=>"vault: entry removed".into(),Err(e)=>format!("vault: {e}")}
     } else {
         "vault add <name> <kind> <secret>  |  vault rm <name>  |  vault".into()
     }
@@ -527,15 +463,15 @@ mod tests {
 
     #[test]
     fn help_never_contains_a_secret() {
-        let said = handle_command("add onlynamekind");
+        let said = handle_command("add onlynamekind",None);
         assert!(said.contains("vault add"));
-        let said = handle_command("");
+        let said = handle_command("",None);
         assert!(said.contains("vault add"));
     }
 
     #[test]
     fn unknown_kind_is_refused() {
-        let said = handle_command("add x pin 1234");
+        let said = handle_command("add x pin 1234",None);
         assert!(said.contains("unknown kind"), "{said}");
         assert!(
             !said.contains("1234"),
@@ -547,5 +483,39 @@ mod tests {
     fn masks_are_bounded() {
         assert_eq!(mask("ab"), "**");
         assert_eq!(mask(&"x".repeat(100)).len(), 12);
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use crate::worlds::{SharedGraphSession,identity::{self,RobotRegistry,RobotHost}};
+    use cyb_core::{GraphSession,robot::{Registry,host::Host,remote}};
+    #[test]
+    fn private_vault_uses_selected_custody_rejects_revocation_and_keeps_secrets_out_of_history() {
+        let dir=tempfile::tempdir().unwrap();let directory=dir.path().join("robot");
+        let session=GraphSession::ephemeral();let registry=Registry::from_database(session.database()).unwrap();
+        let host=Host::new(dir.path().into(),directory.clone(),"test-device".into()).unwrap();
+        let mut world=World::new();world.insert_resource(super::super::Notice::default());world.insert_resource(VaultView::default());
+        world.insert_resource(RobotRegistry(registry.clone()));world.insert_resource(RobotHost(host.clone()));
+        world.insert_resource(SharedGraphSession{session:std::sync::Arc::new(std::sync::Mutex::new(session)),version:std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0))});
+        host.execute(&registry,&["create","a",&remote::hex(&[1;32])]).unwrap();identity::refresh(&mut world).unwrap();
+        let first=world.resource::<Identity>().clone();
+        assert_eq!(handle_command("add canary password private-canary",Some(&first)),"vault: entry sealed");
+        let entries=first.private_entries("view").unwrap();assert_eq!(entries.len(),2);assert_eq!(entries[1].value,"private-canary");
+        assert!(!directory.join("mnemonic").exists());assert!(!directory.join("vault.enc").exists());
+        host.execute(&registry,&["create","b",&remote::hex(&[2;32])]).unwrap();identity::refresh(&mut world).unwrap();
+        let second=world.resource::<Identity>().clone();assert_eq!(second.private_entries("view").unwrap().len(),1);
+        assert_ne!(entries[0].value,second.private_entries("view").unwrap()[0].value);
+        // Work captured under the first key stays first even after the UI switch.
+        assert_eq!(first.private_entries("view").unwrap()[1].value,"private-canary");
+        host.execute(&registry,&["revoke",&remote::hex(&first.attachment)]).unwrap();
+        assert!(first.private_entries("copy").is_err());
+        assert!(!handle_command("rm canary",Some(&first)).contains("removed"));
+        host.execute(&registry,&["watch-foreign","cosmos","address","network"]).unwrap();identity::refresh(&mut world).unwrap();
+        assert!(!world.contains_resource::<Identity>());assert!(world.resource::<VaultView>().entries.is_empty());
+        let mut after=None;
+        loop {let (next,actions)=registry.actions(after).unwrap();for action in actions {assert_eq!(action.kind,"vault/access");assert!(!action.payload.windows(6).any(|b|b==b"canary"));}if next==after{break}after=next;}
+        assert!(world.resource::<SharedGraphSession>().session.lock().unwrap().is_empty());
     }
 }

@@ -15,6 +15,7 @@
 tool = [
   { name = "hemera",     dir = "hemera",        pkg = "hemera-cli",  desc = "particle identity" },
   { name = "mudra",      dir = "mudra",                              desc = "neuron identity" },
+  { name = "neuron-runtime", dir = "neuron", pkg = "neuron-cli", bin = "neuron", desc = "standalone neuron runtime (robot attachments: cy neuron)" },
   { name = "nox",        dir = "nox",           pkg = "nox-cli",     desc = "virtual machine" },
   { name = "rune",       dir = "rune",          pkg = "rune-cli",    desc = "dynamic language" },
   { name = "trident",    dir = "trident",                            desc = "provable language" },
