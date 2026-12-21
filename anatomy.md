@@ -7,7 +7,7 @@ crystal-domain: cyb
 ---
 # anatomy — the source of truth
 
-the robot is cy with a body. the agent's sixteen organs are specified in [[cy/specs/anatomy|cy]]; this page keeps the organs that need a screen, a camera or a speaker, and the parts that belong to neither yet. every surface of the body — the app's worlds, the docs, [cyb.ai](https://cyb.ai), the crates — names things by this page and by [[cy/specs/anatomy|cy anatomy]]. a page that cannot be traced to a part is either legacy or component matter.
+cyb is the robot: [[cy]] whose terminal interface is extended to a graphical one. the agent's organs are specified in [[cy/specs/anatomy|cy]]; this page keeps the organs that need a screen, a camera or a speaker — first the grid that shows them all, [[cyb/parts/chroma|chroma]] — and the parts that belong to neither yet. every surface of the body — the app's worlds, the docs, [cyb.ai](https://cyb.ai), the crates — names things by this page and by [[cy/specs/anatomy|cy anatomy]]. a page that cannot be traced to a part is either legacy or component matter.
 
 ## I · identity — who
 
